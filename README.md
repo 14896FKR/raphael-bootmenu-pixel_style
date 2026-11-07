@@ -1,281 +1,317 @@
-# BootMenu for Redmi K20 Pro (raphael)
+<p align="center">
+  <img src="docs/preview-menu.jpg" width="240" alt="BootMenu v0.8 主菜单">
+</p>
 
-A graphical, touch-enabled multi-boot selector that runs from the **boot**
-partition of the Redmi K20 Pro (codename **raphael**, Snapdragon 855 / msmnile).
+<h1 align="center">BootMenu</h1>
 
-On every normal boot it shows a menu of the ROMs you configured. Pick one and it
-writes that ROM's `boot.img` to the **recovery** partition, its `dtbo.img` to
-the **dtbo** partition, then reboots into recovery — which now boots the ROM you
-chose. The BootMenu itself stays untouched in the boot partition, so the menu
-keeps working and you can switch ROMs on every reboot.
+<p align="center">
+  <b>红米 K20 Pro（raphael）图形化多系统启动菜单</b><br>
+  开机点一下就能换系统，菜单常驻 boot 分区，不会被 ROM 覆盖。
+</p>
 
-Title bar: `BootMenu v0.8  by半杯苏打`
+<p align="center">
+  <img alt="platform" src="https://img.shields.io/badge/platform-Android-3DDC84?logo=android&logoColor=white">
+  <img alt="arch" src="https://img.shields.io/badge/arch-aarch64-0aa2c0">
+  <img alt="device" src="https://img.shields.io/badge/device-raphael_K20_Pro-e94560">
+  <img alt="version" src="https://img.shields.io/badge/version-v0.8-22d3ee">
+  <img alt="license" src="https://img.shields.io/badge/license-GPL--2.0-lightgrey">
+  <img alt="qq" src="https://img.shields.io/badge/QQ%20Group-1085925013-12B7F5?logo=tencentqq&logoColor=white">
+</p>
 
-**v0.8 changes**
+<p align="center">
+  <a href="README_EN.md">English</a> · <b>简体中文</b>
+</p>
 
-- **The *Recovery* entry exits the menu** into OrangeFox/TWRP recovery: the
-  wrapper then execs the real recovery — no reboot involved.
-- **Unlimited ROM entries** — the 10-entry cap is gone; long lists scroll
-  automatically with `^ more` / `v more` indicators.
-- Version bumped to v0.8; the title/署名 is unchanged. (The Back key is
-  disabled; volume keys cancel the countdown and move the selection.)
+---
 
-**v0.7 features (still present)**
+## 这是什么
 
-- **GRUB-style theming** — a background image (PNG/JPG/BMP) plus custom
-  `#RRGGBB` colors via a `theme.conf`.
-- **Recovery entry** — exits the menu into OrangeFox/TWRP recovery.
-- **Power actions** — *Fastboot / Bootloader*, *EDL (9008)*, *Reboot*,
-  *Poweroff*.
-- **Countdown + default entry** — auto-boot a chosen ROM after N seconds;
-  set `timeout=0` to disable.
-- **Battery indicator** — live percentage (and charging state) in the header.
+给红米 K20 Pro（代号 **raphael**，骁龙 855 / msmnile）写的开机多系统菜单。
 
-> ⚠️ Flashing boot/recovery images can brick a device if used incorrectly.
-> Know how to recover with fastboot before using this. Tested only on
-> raphael. Use at your own risk.
+它本体是一个静态链接的 aarch64 程序，跟 OrangeFox Recovery 的 ramdisk 打包在一起，**常驻 boot 分区**。每次开机先进菜单，你选哪个系统，它就把那个系统的 `boot.img` 写进 **recovery 分区**、`dtbo.img` 写进 **dtbo 分区**，再把 `misc` 标记成 `boot-recovery`，然后重启——设备从 recovery 分区引导，正好进入你选的那个系统。
 
-## How it works
+菜单自己在 boot 分区，不碰 system/vendor，所以切换系统、系统更新都覆盖不到它，下次开机照样弹。
 
-```
-power on
-   │
-   ▼
-boot partition = BootMenu (OrangeFox kernel + patched ramdisk)
-   │
-   ▼
-recovery service replaced by /sbin/bootmenu_wrapper.sh
-   │  mounts /data, runs /sbin/bootmenu
-   ▼
-        ┌──────────── BootMenu UI ────────────┐
-        │ read /data/setboot/file.txt (unlim) │
-        │ ROMs + Recovery / power actions     │
-        │ volume ± navigate / touch / power   │
-        │ optional countdown → default ROM    │
-        │ Back → exit to OrangeFox recovery   │
-        └─────────────────────────────────────┘
-   │                          │
- select a ROM            choose an action
-   │                          │
-   ▼                          ▼
-dd ROM boot.img ─►recovery   Recovery → reboot recovery
-dd ROM dtbo.img ─►dtbo       Fastboot/EDL → BCB + reboot
-misc = boot-recovery         Reboot / Poweroff → kernel reboot/poweroff
-reboot ─► recovery partition (now the chosen ROM) ─► ROM boots
-```
+> [!WARNING]
+> 刷分区有风险。本项目只在 K20 Pro（raphael）上实测，别的机型不要刷。动手前请确认自己会用 fastboot 救砖，并备份好 boot / recovery 分区。
 
-BootMenu lives in **boot**; the selected ROM is launched through the
-**recovery** partition, so the menu is never overwritten by a ROM.
+---
 
-## Controls
+## 特性
 
-| Input            | Action                          |
-|------------------|---------------------------------|
-| Volume + / -     | cancel the countdown and move selection up / down (scrolls when the list is long) |
-| Power key        | confirm selection               |
-| Touch an entry   | select that entry directly      |
-| Any key / touch  | cancel a running countdown      |
-| Back key         | disabled (no action)            |
+| 能力 | 说明 |
+| --- | --- |
+| **图形菜单** | 直接走 DRM/KMS 上屏（raphael 没有 `/dev/fb0`），双缓冲 + page flip，不闪屏 |
+| **触摸 + 按键** | 音量 ± 选择、电源键确认、电容屏直接点选 |
+| **系统数量不限** | 动态列表，超出一屏自动滚动，顶部 `^ more` / 底部 `v more` 提示 |
+| **自动刷写** | 选中即写 `boot.img` → recovery、`dtbo.img` → dtbo，标记 `misc` 后重启 |
+| **菜单常驻** | 本体在 boot 分区，切换系统不会把自己覆盖掉 |
+| **GRUB 风格主题** | `theme.conf` 配背景图（PNG / JPG / BMP）+ 全套颜色 |
+| **倒计时 + 默认项** | 到点自动进默认系统，任意输入取消；`timeout=0` 关闭 |
+| **实时电量** | 右上角电量百分比 + 充电状态 |
+| **引导 / 电源动作** | Recovery、Fastboot、EDL(9008)、重启、关机 |
+| **中文显示** | 内置点阵字形，可选 Unifont `font.hex` 扩展更多字符 |
 
-The **Recovery entry** (in the *引导 / 电源* section) **exits the menu**: the
-wrapper then execs the real OrangeFox recovery — no reboot. The menu always
-shows the power actions even if no ROM is configured; only when no display can
-be opened does it exit and start the real OrangeFox recovery.
+### v0.8 更新
 
-## Configuration
+- **Recovery 项改成「退出菜单」**：选中后 wrapper 直接 `exec` 真正的橙狐，不再多绕一圈重启
+- **系统数量上限取消**：10 项限制去掉，列表自动滚动
+- **返回键取消**：按了无任何动作；音量键按下即取消倒计时并上下选择
+- 版本号 `v0.8`，署名仍是 `by半杯苏打`
 
-`/data/setboot/file.txt` contains ROM lines and optional settings.
+---
 
-**ROM lines** — one per line, **no limit** (long lists scroll automatically):
+## 工作原理
 
-```
-# comments start with #
-Display Name|/path/to/boot.img|/path/to/dtbo.img
+```mermaid
+flowchart TD
+    A["开机"] --> B["boot 分区：BootMenu<br/>OrangeFox 内核 + 改造 ramdisk"]
+    B --> C["recovery 服务被替换为<br/>/sbin/bootmenu_wrapper.sh"]
+    C --> D["mount /data → 运行 /sbin/bootmenu"]
+    D --> E["读取 /data/setboot/file.txt"]
+    E --> F["图形菜单：系统项 + 引导 / 电源动作"]
+    F -->|"选中某个系统"| G["dd boot.img → recovery 分区<br/>dd dtbo.img → dtbo 分区"]
+    G --> H["misc 写入 boot-recovery"]
+    H --> I["重启 → 从 recovery 引导<br/>进入所选系统"]
+    F -->|"Recovery"| J["退出菜单 → exec 橙狐 Recovery"]
+    F -->|"Fastboot / EDL / 关机"| K["对应动作后重启或断电"]
 ```
 
-- Paths are relative to `/data`. A leading `/` that is not `/data/` gets
-  `/data` prepended automatically, so `/setboot/los21/boot.img` works.
-- Names are free text (Chinese and other Unicode supported via the built-in
-  glyphs plus an optional external font).
+几个关键点：
 
-**Settings** — `key=value` (or `key: value`):
+- boot 分区里始终是 BootMenu，所以每次开机都能选，不会被某个 ROM 的 `boot.img` 顶掉
+- 切换系统的代价是**一次重启 + 从 recovery 引导**，不是无缝切换
+- `/data` 挂不上（比如开了锁屏加密）时读不到配置，程序会直接退出进橙狐
 
-| Key | Meaning |
-|-----|---------|
-| `timeout=10` | countdown seconds before auto-booting the default ROM; any input cancels it. **`0` disables the countdown** (default). |
-| `default=LineageOS 21` | default ROM by name, or by 1-based number (`default=2`). Falls back to the first ROM. Marked with a **默认** badge. |
-| `theme=/setboot/theme.conf` | GRUB-style theme file. If omitted, `/data/setboot/theme.conf` is tried automatically. |
+![刷写过程](docs/preview-flash.jpg)
 
-Example:
+---
+
+## 安装
+
+**前提**
+
+- 红米 K20 Pro（raphael），已解 BL 锁
+- 可用的 Recovery（OrangeFox R12.1 实测通过，TWRP 同结构也可以）
+- 会用 fastboot 救砖
+
+**三步**
+
+1. 下载 Release 里的 `bootmenu_boot_v0.8.img`
+2. 手机存储建 `bootmenu` 文件夹，把 `boot.img` 和 `flash_bootmenu.sh` 放进去
+3. 进 Recovery，在终端或 `adb shell` 里跑安装脚本，按提示输入 `y`
+
+```sh
+# 进 Recovery 后
+adb push bootmenu_boot_v0.8.img /sdcard/bootmenu/boot.img
+adb push scripts/flash_bootmenu.sh /sdcard/bootmenu/
+adb shell "sh /sdcard/bootmenu/flash_bootmenu.sh"
+```
+
+脚本会先把当前 boot 分区备份到 `/sdcard/bootmenu/boot_backup.img`，再把 BootMenu 刷进去。刷完重启即可见菜单。
+
+---
+
+## 配置
+
+配置文件：`/data/setboot/file.txt`
+
+### 系统项
+
+一行一个系统，**没有数量上限**：
+
+```
+名称|boot.img 路径|dtbo.img 路径
+```
+
+路径相对 `/data`，所以 `/setboot/los21/boot.img` 等价于 `/data/setboot/los21/boot.img`。
 
 ```
 MIUI 14 Stable|/setboot/miui14/boot.img|/setboot/miui14/dtbo.img
 LineageOS 21|/setboot/los21/boot.img|/setboot/los21/dtbo.img
 Evolution X|/setboot/evox/boot.img|/setboot/evox/dtbo.img
-timeout=10
-default=LineageOS 21
 ```
 
-Layout on `/data`:
+### 全局设置
+
+`key=value` 或 `key: value` 都行：
+
+| 键 | 说明 |
+| --- | --- |
+| `timeout=10` | 倒计时秒数，到点自动进默认项；任意按键或触摸取消。**`0` 关闭倒计时（默认）** |
+| `default=LineageOS 21` | 默认项，可写名称或序号（从 1 开始），不写则取第一项；该项带「默认」标记 |
+| `theme=/setboot/theme.conf` | 主题文件；不写时会自动尝试 `/data/setboot/theme.conf` |
+
+### 目录结构
 
 ```
 /data/setboot/
-├── file.txt          # config
-├── theme.conf        # optional, GRUB-style theme (colors + background)
-├── bg.png            # optional, theme background (PNG/JPG/BMP)
-├── font.hex          # optional, GNU Unifont .hex for extra glyphs
-├── miui14/{boot.img,dtbo.img}
-└── los21/{boot.img,dtbo.img}
+├── file.txt          配置（本文件）
+├── theme.conf        可选：GRUB 风格主题
+├── bg.png            可选：主题背景图（PNG / JPG / BMP）
+├── font.hex          可选：Unifont .hex 字形
+├── miui14/
+│   ├── boot.img
+│   └── dtbo.img
+└── los21/
+    ├── boot.img
+    └── dtbo.img
 ```
 
-Templates: [`assets/file.txt.example`](assets/file.txt.example) and
-[`assets/theme.conf.example`](assets/theme.conf.example).
+完整带注释的示例见 [`assets/file.txt.example`](assets/file.txt.example)。
 
-### GRUB-style theme (`theme.conf`)
+---
 
-A small, GRUB-inspired subset: `key: value` / `key=value`, `#` comments. Colors
-are `#RRGGBB`; the background is scaled (center-crop, cover) to the panel.
+## 操作
 
+| 输入 | 动作 |
+| --- | --- |
+| 音量 + / − | 取消倒计时，并上 / 下选择（列表长了会滚动） |
+| 电源键 | 确认进入所选项 |
+| 触摸某一项 | 直接选中该项 |
+| 返回键 | **无动作**（已取消，要进 Recovery 请选菜单里的 Recovery 项） |
+
+倒计时进行中，任何输入都会取消倒计时，不会误触发自动启动。
+
+---
+
+## 主题
+
+GRUB 风格，颜色统一 `#RRGGBB`，写一个 `theme.conf` 就行：
+
+```ini
+desktop-image: "/setboot/bg.png"   # 背景图，建议 1080x2340，自动居中裁剪铺满
+
+bg-top:           "#1a1a2e"        # 无背景图时的渐变
+bg-bottom:        "#16213e"
+
+title-color:      "#ffd700"        # 大标题
+text-color:       "#eeeeee"        # 菜单项文字
+dim-color:        "#9aa4b2"        # 次要文字
+panel-color:      "#0f3460"        # 普通项底板
+border-color:     "#e94560"        # 普通项边框
+selected-bg:      "#e94560"        # 选中项底板
+selected-fg:      "#ffffff"        # 选中项文字
+accent-color:     "#22d3ee"        # 动作项 / 倒计时 / 分区标题
 ```
-desktop-image: "/setboot/bg.png"
-title-color:  "#ffd700"
-text-color:   "#eeeeee"
-dim-color:    "#9aa4b2"
-panel-color:  "#0f3460"
-border-color: "#e94560"
-selected-bg:  "#e94560"
-selected-fg:  "#ffffff"
-accent-color: "#22d3ee"
-bg-top:       "#1a1a2e"   # fallback gradient when no image is set
-bg-bottom:    "#16213e"
-```
 
-Image decoding uses the public-domain **stb_image** single-header library
-(`src/stb_image.h`, implemented in `src/stb_impl.c`); no external image
-libraries are needed.
+示例文件见 [`assets/theme.conf.example`](assets/theme.conf.example)。
 
-### Power actions
+---
 
-The *引导 / 电源* section always provides **Recovery**, **Fastboot /
-Bootloader**, **EDL 模式 (9008)**, **Reboot 重启**, and **Poweroff 关机**.
-Fastboot uses the BCB (`bootonce-bootloader`) plus the `bootloader` reboot
-reason; EDL tries the `edl`/`emergency`/`9008` reboot reasons and the Qualcomm
-`android_usb boot_mode` node, falling back to fastboot if the kernel/firmware
-does not support it. **EDL is high-risk** (9008 deep-flash mode).
+## 常见问题
 
-### Unicode / Chinese font
+<details>
+<summary>开机黑屏 / 直接进了 Recovery</summary>
 
-The binary has a built-in 8×16 ASCII font plus the 16×16 glyphs used by the UI
-(**半杯苏打**, 引导/电源/重启/关机/默认/电量/充电中/模式 etc.). For arbitrary
-Unicode menu names, drop a GNU Unifont `.hex` file at
-`/data/setboot/font.hex`; both 8×16 and 16×16 glyphs are parsed. Get it from
-<https://unifoundry.com/unifont/>.
+先看日志 `/tmp/bootmenu.log`（在 Recovery 里 `adb shell cat /tmp/bootmenu.log`）。
 
-## Build
+最常见的原因是 `/data` 没挂上：设备开了锁屏加密时，早期启动阶段读不了 `/data`，配置读不到，程序会直接退出进橙狐。先取消锁屏密码再试。
+</details>
 
-You need an aarch64 cross toolchain, `cpio` and Python 3:
+<details>
+<summary>选择系统后进不去，还是回到菜单</summary>
 
-```bash
+检查该系统的 `boot.img` / `dtbo.img` 路径是否写对（相对 `/data`）、文件是否存在。另外 recovery 和 dtbo 分区都是 128MB，镜像超了写不进去。
+</details>
+
+<details>
+<summary>触摸不灵</summary>
+
+不同批次的触控 IC 节点可能不同，程序会尝试 `event0` / `event3` / `event4`。触摸不灵时音量键 + 电源键照常可用。
+</details>
+
+<details>
+<summary>系统名显示成方块</summary>
+
+内置字形只覆盖常用字符。把 [GNU Unifont](https://unifoundry.com/unifont/) 的 `.hex` 文件放到 `/data/setboot/font.hex`，重启即可加载更多字形。
+</details>
+
+<details>
+<summary>会被系统更新覆盖吗</summary>
+
+不会。菜单在 boot 分区，常规 OTA 不动它。只有刷了包含 boot 的完整官方包才会被顶掉，重刷一次 `flash_bootmenu.sh` 就回来了。
+</details>
+
+<details>
+<summary>能上别的机型吗</summary>
+
+不能。底包内核、分区布局、DRM 设备节点都是按 raphael 定的，换机型要自己改源码重新编。
+</details>
+
+---
+
+## 从源码构建
+
+依赖（Debian / Ubuntu）：
+
+```sh
 sudo apt-get install gcc-aarch64-linux-gnu cpio python3
 ```
 
-Then build from an OrangeFox (or TWRP) recovery image for raphael:
-
-```bash
-./build.sh /path/to/OrangeFox_raphael_recovery.img out/boot.img
-```
-
-The script compiles a static `bootmenu` binary, unpacks the base image, injects
-the binary + wrapper into the ramdisk, rewrites the `recovery` service, and
-repacks an Android boot v0 image (~37 MB, well within the 128 MB partition).
-
-### Manual / step by step
-
-The individual stages live in [`src/`](src/):
-
-| Script | Purpose |
-|--------|---------|
-| `src/bootmenu.c` | the menu program (DRM/KMS graphics, evdev input, theming, flashing, reboot) |
-| `src/stb_image.h` / `src/stb_impl.c` | public-domain PNG/JPG/BMP decoder (theme background) |
-| `src/bootmenu_wrapper.sh` | recovery-service wrapper: mount /data, run menu, exec recovery |
-| `src/unpack_bootimg.py` | split a boot v0 image into kernel + ramdisk |
-| `src/inject.py` | install binary/wrapper and patch `init.recovery.service.rc` |
-| `src/repack_cpio.py` | rebuild the ramdisk as cpio newc + gzip |
-| `src/pack_bootimg.py` | rebuild the Android boot v0 image |
-
-Compile the binary on its own with (note the second translation unit):
-
-```bash
-aarch64-linux-gnu-gcc -static -O2 -s -I src -o bootmenu \
-    src/bootmenu.c src/stb_impl.c -lm
-```
-
-## Install
-
-1. Boot into OrangeFox/TWRP recovery.
-2. Copy the built `boot.img` and [`scripts/flash_bootmenu.sh`](scripts/flash_bootmenu.sh)
-   to the device (e.g. `/sdcard/bootmenu/`).
-3. Run the installer from a recovery terminal / `adb shell`:
-   ```sh
-   sh /sdcard/bootmenu/flash_bootmenu.sh
-   ```
-   It backs up the current boot partition, flashes BootMenu to **boot**, and
-   creates `/data/setboot/`.
-4. Put your ROM images and `file.txt` in `/data/setboot/` and reboot.
-
-Manual equivalent:
+需要一个 raphael 的 OrangeFox / TWRP recovery 镜像当底包：
 
 ```sh
-dd if=/sdcard/bootmenu/boot.img of=/dev/block/bootdevice/by-name/boot
-mkdir -p /data/setboot
+./build.sh <base_recovery.img> [输出路径，默认 out/boot.img]
 ```
 
-## Display notes (raphael)
+五步流水线：编译静态 aarch64 程序 → 解包底包 → 解 ramdisk cpio → 注入 `bootmenu` + wrapper 并改写 recovery service → 重打包 ramdisk 并重建 boot.img。
 
-The panel is a Samsung **command-mode** DSI command-mode panel
-(`samsung,ea8076`, 1080×2340) driven by `msm_drm`; there is **no `/dev/fb0`**.
-Getting pixels on screen required, in order:
+| 目录 | 内容 |
+| --- | --- |
+| `src/bootmenu.c` | 主程序（DRM 输出、输入、菜单、配置、主题、刷写） |
+| `src/bootmenu_wrapper.sh` | 挂 `/data`、起菜单、退出后 `exec` 真 recovery |
+| `src/inject.py` | 改 ramdisk 里的 `init.recovery.service.rc` |
+| `src/unpack_bootimg.py` / `pack_bootimg.py` | boot 镜像解包 / 重打包 |
+| `src/repack_cpio.py` | ramdisk 重打包（newc + gzip） |
+| `scripts/flash_bootmenu.sh` | Recovery 内一键刷入 |
+| `assets/` | `file.txt` / `theme.conf` 模板 |
 
-1. open `/dev/dri/card0` and take master (`DRM_IOCTL_SET_MASTER`);
-2. pick a valid CRTC from `possible_crtcs` and the connected internal connector
-   (ignore the external 4096×2160 connector);
-3. create dumb buffers with `DRM_FORMAT_XBGR8888` (fallback `XRGB8888`);
-4. **disable the CRTC (`fb_id=0`), wait, then re-enable it** to cleanly take
-   over the bootloader's continuous-splash framebuffer;
-5. turn the connector DPMS on and set backlight through
-   `/sys/class/backlight/panel0-backlight/brightness`;
-6. render into a back buffer and present with atomic-ish double-buffered
-   `DRM_IOCTL_MODE_PAGE_FLIP` (waiting for the flip event); a plain
-   `DIRTYFB` ioctl does **not** work on this panel.
+产物：约 37.5MB 的 boot.img（aarch64 静态程序约 690KB，其余是 OrangeFox 内核 + ramdisk）。
 
-Input devices observed: `qpnp_pon` (power), `gpio-keys` (volume),
-`goodix_ts`/`uinput-goodix` (touch).
+---
 
-## Project layout
+## 版本
 
-```
-.
-├── build.sh                  # one-click build
-├── assets/
-│   ├── file.txt.example      # config template
-│   └── theme.conf.example    # GRUB-style theme template
-├── scripts/
-│   └── flash_bootmenu.sh     # recovery-side installer
-└── src/
-    ├── bootmenu.c            # menu program
-    ├── stb_image.h           # PNG/JPG/BMP decoder (header-only)
-    ├── stb_impl.c            # stb_image implementation unit
-    ├── bootmenu_wrapper.sh   # recovery-service wrapper
-    ├── unpack_bootimg.py
-    ├── inject.py
-    ├── repack_cpio.py
-    └── pack_bootimg.py
-```
+| 版本 | 主要变化 |
+| --- | --- |
+| **v0.8** | Recovery 项改为退出菜单进橙狐；系统数量不限 + 自动滚动；取消返回键，音量键取消倒计时 |
+| v0.7 | GRUB 风格主题、Recovery 入口、电源动作卡、倒计时 + 默认项、实时电量、中文点阵扩展 |
+| v0.6 | 修复 DRM 黑屏（master + CRTC 重配 + 双缓冲 page flip），刷 recovery 分区 + 重启进 recovery |
 
-## License
+---
 
-GPL-2.0 (it links against and reuses the Linux/DRM userspace ABI, and is
-designed to be combined with GPL recovery images). See [`LICENSE`](LICENSE).
+## 下载
 
-The base kernel/ramdisk comes from your own OrangeFox/TWRP image and is **not**
-redistributed here.
+- Release / 标签页：[`BootMenu_raphael_v0.8`](https://github.com/oneder32/raphael-bootmenu/releases)
+- 想自己改：clone 本仓库，按上面「从源码构建」走一遍
+
+---
+
+## 交流
+
+有问题、想提需求、或者想贡献机型适配，都可以进群：
+
+<p align="center">
+  <b>QQ 群：1085925013</b>
+</p>
+
+提 issue 也欢迎，附上 `/tmp/bootmenu.log` 和机型信息会快很多。
+
+---
+
+## 赞赏
+
+如果这个菜单帮你省了事，可以请作者喝一杯：
+
+<p align="center">
+  <img src="docs/donate.png" width="220" alt="赞赏码">
+</p>
+
+---
+
+## 许可证
+
+[GPL-2.0](LICENSE)。基于 OrangeFox Recovery 的内核与 ramdisk 打包，相关部分遵循其原始许可。
+
+<p align="center"><sub>BootMenu v0.8 · by半杯苏打 · 红米 K20 Pro (raphael)</sub></p>
