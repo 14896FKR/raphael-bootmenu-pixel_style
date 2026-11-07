@@ -92,7 +92,7 @@ Key points:
 **Requirements**
 
 - Redmi K20 Pro (raphael) with an unlocked bootloader
-- A working Recovery (tested with OrangeFox R12.1; TWRP with the same layout also works)
+- A working Recovery (tested with OrangeFox R12.1; TWRP with an equivalent layout should work, untested)
 - You know how to recover with fastboot
 
 **Three steps**

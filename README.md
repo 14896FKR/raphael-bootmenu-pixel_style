@@ -92,7 +92,7 @@ flowchart TD
 **前提**
 
 - 红米 K20 Pro（raphael），已解 BL 锁
-- 可用的 Recovery（OrangeFox R12.1 实测通过，TWRP 同结构也可以）
+- 可用的 Recovery（OrangeFox R12.1 实测通过；TWRP 等同结构的底包理论上可用，未逐一实测）
 - 会用 fastboot 救砖
 
 **三步**
