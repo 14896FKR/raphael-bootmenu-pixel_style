@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/preview-v1-home.jpg" width="240" alt="BootMenu v1.0 home screen">
+  <img src="docs/1779729097190.png" width="240" alt="BootMenu v1.0 home screen">
 </p>
 
 <h1 align="center">BootMenu</h1>
