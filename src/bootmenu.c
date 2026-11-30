@@ -560,9 +560,9 @@ static char   cfg_theme_path[MAX_PATH_LEN] = "";
 static int    rom_count = 0;            /* number of ROM entries (before actions) */
 static int    default_item_idx = -1;    /* resolved default ROM index */
 /* v1.0: default flash targets + test mode */
-static char   cfg_boot_dst[32]   = "boot";      /* boot.img target; BootMenu itself lives in recovery */
+static char   cfg_boot_dst[32]   = "recovery";  /* boot.img target; BootMenu itself lives in boot */
 static char   cfg_dtbo_dst[32]   = "dtbo";
-static char   cfg_reboot_to[32]  = "system";    /* system = boot the flashed system */
+static char   cfg_reboot_to[32]  = "recovery";  /* recovery = boot the image just written */
 static int    test_mode = 0;                    /* no config / trailing "test" */
 static int    test_mode_reason = 0;             /* 1 = no config file, 2 = config requested */
 #ifndef EXIT_ON_ADV

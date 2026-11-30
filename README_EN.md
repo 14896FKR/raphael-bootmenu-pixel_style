@@ -6,7 +6,7 @@
 
 <p align="center">
   <b>A graphical multi-boot menu for the Redmi K20 Pro (raphael)</b><br>
-  Light frosted-glass UI · tap a card to switch systems · the menu lives in the recovery partition and survives ROM updates
+  Light frosted-glass UI · tap a card to switch systems · the menu sits in the boot partition, so powering on lands straight in it
 </p>
 
 <p align="center">
@@ -28,10 +28,11 @@
 
 A boot-time multi-system menu for the Redmi K20 Pro (**raphael**, Snapdragon 855 / msmnile).
 
-It is a statically linked aarch64 binary packed into the OrangeFox Recovery ramdisk, and it **lives in the recovery partition**. To switch systems, reboot into recovery (hold Power + Volume Up from off, or `adb reboot recovery`) and the menu appears:
+It is a statically linked aarch64 binary packed with the OrangeFox Recovery ramdisk into one boot image, and it is **flashed to the boot partition**. The boot partition is the first thing the bootloader runs, so no key combo, no detour through recovery — the menu is simply there on power-on:
 
-- Tap a system card → the system's `boot.img` is written to the **boot partition** and `dtbo.img` to the **dtbo partition** → normal reboot boots the new system
-- The menu itself stays in the recovery partition and never touches system / vendor, so ROM OTAs can't overwrite it
+- Tap a system card → that system's `boot.img` is written to the **recovery partition**, `dtbo.img` to the **dtbo partition**, then `boot-recovery` is written to misc → on reboot the bootloader boots the recovery partition, which is the system you just wrote
+- The menu itself stays in the boot partition; switching only touches recovery / dtbo / misc, never system or vendor
+- The trade-off: a stock full package or OTA rewrites boot and wipes the menu — flash the image again and it's back
 
 > [!WARNING]
 > Partition flashing is risky. This has only been tested on the K20 Pro (raphael). Do not flash it on other devices. Make sure you can recover with fastboot, and back up your boot / recovery partitions first.
@@ -45,7 +46,7 @@ It is a statically linked aarch64 binary packed into the OrangeFox Recovery ramd
 | **Frosted-glass UI** | v1.0 default: pale cyan → white → lavender gradient, translucent white rounded cards, blue outline + check mark on the selected card |
 | **Card icons** | Each system can have a PNG/JPG icon; without one, a letter tile from the system name initial is drawn |
 | **Boot animation** | Choosing a system plays an icon + loading-ring animation before flashing |
-| **Exit menu** | A slim card at the bottom; one tap leaves BootMenu and returns to OrangeFox Recovery |
+| **Advanced options** | A card at the bottom opens a power panel: Recovery / Fastboot / EDL 9008 / Reboot / Power off |
 | **Off-mode charging** | Plugged in while powered off it shows a stock-charger style screen: pure black, outlined battery, horizontal green fill, white bolt, large percentage |
 | **Test mode** | No config file, or a trailing `test` (or `text`) line, shows four demo cards (Android / Windows / Linux / iOS); swipe **and tap both work**, but nothing is ever flashed |
 | **Configurable partition targets** | `boot_target` / `dtbo_target` / `reboot_to` globally, overridable per entry (`boot=recovery`) |
@@ -56,22 +57,22 @@ It is a statically linked aarch64 binary packed into the OrangeFox Recovery ramd
 | **Countdown + default** | Auto-boots the default entry; any input cancels; `timeout=0` disables it |
 | **Battery percentage** | `72%` right next to the battery icon, `72%+` while charging, turns red below 20% |
 | **Responsiveness** | Glyph drawing merges same-alpha runs per row; a full-screen repaint costs about 1/4 of what it used to |
-| **Fonts** | Latin letters and digits use **Monaspace Neon Medium**, CJK uses Noto Sans CJK SC Medium — both drawn on one baseline into 4bpp bitmap faces (64px body, 128px hero), real proportional advances, no fake spacing |
+| **Fonts** | Latin letters and digits use **Kirk Mono Regular**, CJK uses MiSans — both drawn on one baseline into 4bpp bitmap faces (64px body, 128px hero), real proportional advances, no fake spacing |
 
 ### What's new in v1.0
 
 - **New frosted-glass home screen** — card layout replaces the old dark list; legacy dark theme files automatically fall back to the classic style
 - **System icons** — put an icon path in the 4th config field (PNG / JPG)
 - **Boot animation** — plays a loading-ring animation after choosing a system
-- **Exit menu** — one tap on the bottom card leaves the menu and returns to Recovery
+- **Advanced options** — the bottom card opens the power panel (Recovery / Fastboot / EDL / Reboot / Power off) at once
 - **Off-mode charging screen** — enters it when `androidboot.mode=charger` is detected, redrawn to look like the stock charger (black, green horizontal fill, white bolt, large percentage)
 - **Test mode** — automatic when no config exists, or forced with a `test` line; touch works normally, tapping just never flashes
 - **Partition mapping** — `boot.img` can go to boot or recovery; `reboot_to` can be system / recovery / fastboot / edl / poweroff
 - **Swipe gestures** — the input layer now records both touch-down and touch-up; ≥40px vertical travel counts as a swipe
-- **Monaspace font** — Latin letters and digits switched to Monaspace Neon Medium, CJK stays on Noto Sans CJK SC Medium, both share one baseline so mixed lines stay level
+- **New fonts** — Latin letters and digits use Kirk Mono, CJK uses MiSans, both share one baseline so mixed lines stay level
 - **Battery percentage** — the number now sits beside the battery icon, `+` when charging, red below 20%
 - **Speed** — glyph drawing merges same-alpha pixels per scanline instead of filling pixel by pixel; full-screen repaint is now roughly 4× faster
-- **Fix: "Advanced options / Exit menu" taps did nothing** — the recovery service now has `oneshot` and the wrapper keeps a `/tmp` one-shot marker; previously init relaunched the service after recovery exited, so the menu kept covering the screen
+- **Fix: "Advanced options" taps did nothing** — the recovery service now has `oneshot` and the wrapper keeps a `/tmp` one-shot marker; previously init relaunched the service after recovery exited, so the menu kept covering the screen
 - **Fix: off-mode charging stuck on logo** — the stock `init.recovery.hlthchrg.rc` pointed its `charger` service at a non-existent `/charger -r`; it now runs `/sbin/bootmenu_charge.sh`, with `seclabel` switched from the `charger` domain to `recovery`, `critical` removed (a failing critical service makes init reboot-loop, which also looks like "stuck on logo") and `class core` added
 - **Touch reacts on finger-down** — the card under your finger highlights immediately, the tap fires on release; the swipe threshold went from 40px to 110px so a normal tap is no longer mistaken for a swipe (this was the real reason "Advanced options" seemed dead)
 - **Tap uses the finger-down point** — a slightly drifted release can no longer land on a different card
@@ -86,23 +87,22 @@ It is a statically linked aarch64 binary packed into the OrangeFox Recovery ramd
 
 ```mermaid
 flowchart TD
-    A["Power on"] --> B["boot partition: current system boots"]
-    A2["Reboot to recovery"] --> C["recovery partition: BootMenu + OrangeFox<br/>(recovery service replaced by bootmenu_wrapper.sh)"]
-    C --> D["mount /data → run /sbin/bootmenu"]
-    D --> E{"/data/setboot/file.txt<br/>exists?"}
-    E -->|"no"| F["Test mode: 4 demo cards<br/>swipe only, taps ignored"]
-    E -->|"yes, trailing test"| F
-    E -->|"yes"| G["Glass menu: system cards + exit row"]
-    G -->|"tap a system"| H["Boot animation → boot.img to boot<br/>dtbo.img to dtbo"]
-    H --> I["reboot_to (default system) → new system boots"]
-    G -->|"tap exit row"| J["Leave BootMenu, back to OrangeFox Recovery"]
+    A["Power on (no keys)"] --> B["boot partition: BootMenu<br/>(OrangeFox ramdisk, recovery service replaced by bootmenu_wrapper.sh)"]
+    B --> C["mount /data → run /sbin/bootmenu"]
+    C --> D{"/data/setboot/file.txt<br/>exists?"}
+    D -->|"no"| F["Test mode: 4 demo cards<br/>swipe only, taps ignored"]
+    D -->|"yes, trailing test"| F
+    D -->|"yes"| G["Glass menu: system cards"]
+    G -->|"tap a system"| H["Boot animation → boot.img to recovery<br/>dtbo.img to dtbo"]
+    H --> I["misc gets boot-recovery → reboot"]
+    I --> J["bootloader boots the recovery partition<br/>= the system just written"]
     F -->|"back"| G
 ```
 
 Key points:
 
-- The menu lives in the **recovery partition** and only touches boot / dtbo when switching, so it can't overwrite itself
-- The cost is **one reboot**: enter recovery, pick a system, flash, reboot into it — not seamless switching
+- The menu lives in the **boot partition** and switching only touches recovery / dtbo / misc, so it can't overwrite itself
+- The cost is **one reboot**: pick in the menu, flash, reboot into it — not seamless switching
 - If `/data` can't be mounted (e.g. secure lock screen), no config is available → test mode instead of blindly flashing
 
 ![Flashing](docs/preview-v1-flash.jpg)
@@ -117,20 +117,32 @@ Key points:
 - A working recovery (tested with OrangeFox R12.1; TWRP-based images of the same structure should work, not individually verified)
 - You know how to recover with fastboot
 
-**Three steps**
+**Option A: fastboot (recommended, back up boot first)**
 
-1. Download `bootmenu_recovery_v1.0.img` from Releases
-2. Create a `bootmenu` folder on internal storage and put `boot.img` + `flash_bootmenu.sh` in it
-3. Boot into recovery and run the installer from a terminal or `adb shell`, answer `y`
+1. Download `BootMenu_v1.0_OrangeFox.img` from Releases
+2. Back up the current boot partition — with root, `dd if=/dev/block/bootdevice/by-name/boot of=/sdcard/boot_backup.img`; or simply keep a copy of your current system's `boot.img`
+3. Boot into fastboot and flash:
 
 ```sh
-# from recovery
-adb push bootmenu_recovery_v1.0.img /sdcard/bootmenu/boot.img
+fastboot flash boot BootMenu_v1.0_OrangeFox.img
+fastboot reboot
+```
+
+On the next power-on the menu is right there, no key combo needed.
+
+**Option B: install from recovery**
+
+1. Rename the image to `boot.img` and put it next to `scripts/flash_bootmenu.sh` in `/sdcard/bootmenu/`
+2. Boot OrangeFox / TWRP, run the script from a terminal or `adb shell`, answer `y`
+3. The script backs up the current boot partition to `/sdcard/boot_backup_<time>.img` before writing BootMenu
+
+```sh
+adb push BootMenu_v1.0_OrangeFox.img /sdcard/bootmenu/boot.img
 adb push scripts/flash_bootmenu.sh /sdcard/bootmenu/
 adb shell "sh /sdcard/bootmenu/flash_bootmenu.sh"
 ```
 
-The script backs up the current recovery partition to `/sdcard/recovery_backup_<time>.img` before flashing. Reboot into recovery afterwards and the menu shows up.
+> Flashing the boot partition replaces your current kernel and ramdisk — that is exactly how the menu takes over power-on. To get the old system back, restore the boot backup.
 
 ---
 
@@ -202,11 +214,10 @@ A fully commented template is in [`assets/file.txt.example`](assets/file.txt.exa
 | --- | --- |
 | Swipe up / down | Move the selection to the next / previous card |
 | Tap a system card | Select it and start the flashing flow |
-| Tap "Exit menu" | Leave the menu and return to OrangeFox Recovery |
 | Tap the big bottom button | Launch the selected system |
 | Volume + / − | Cancel the countdown and move up / down |
 | Power key | Confirm the selection |
-| Back key | **No action** (tap "Exit menu" to return to Recovery) |
+| Back key | **No action** (use the "Advanced options" panel for Recovery / Fastboot) |
 
 In test mode a tap moves the selection but never flashes — the screen stays fully interactive, it just does not write partitions.
 
@@ -279,9 +290,9 @@ Check the `boot.img` / `dtbo.img` paths (relative to `/data`) and that the files
 </details>
 
 <details>
-<summary>The menu disappeared after flashing boot</summary>
+<summary>The menu disappeared after a ROM update / OTA</summary>
 
-The menu lives in the recovery partition and normal system switching never touches it. If another recovery image overwrote it, just run `flash_bootmenu.sh` again.
+The menu lives in the boot partition and stock packages / OTAs rewrite boot, wiping it. Flash `BootMenu_v1.0_OrangeFox.img` again (`fastboot flash boot`) — your config under `/data/setboot` is untouched.
 </details>
 
 <details>
@@ -305,11 +316,11 @@ No. The kernel, partition layout and DRM nodes all target raphael specifically; 
 <details>
 <summary>Off-mode charging stuck on the boot logo</summary>
 
-Check whether the program ran at all: after plugging in while powered off, boot recovery and read `/tmp/bootmenu.log`.
+BootMenu in the boot partition is also what the device loads when you plug in while powered off — that is why the charge page can exist at all. To debug, boot into recovery afterwards and read `/data/setboot/charge_boot.log`.
 
-- A `cmdline: ...` line but no `Off-mode charging detected` → the kernel did not pass a charger argument. v1.0 matches `androidboot.mode=charger`, `bootreason=charger`, `poweroff_charging` and `qcom,charger`; send me that line if none match.
-- No log file at all → the **recovery partition was never booted**. On devices like this the off-mode charger path goes through the boot partition, so this UI can never appear unless BootMenu also lives in boot (which would replace your system).
-- Lit screen stuck on the OrangeFox logo → the recovery service does not start in charger mode; that is a base-image behaviour, not the menu.
+- No log at all → the charge page never started. Check that the image is actually in the boot partition (`fastboot flash boot`), not recovery.
+- Log shows the program started but the screen stayed black → a second process grabbed DRM; re-flash the current image (the charge service is one-shot in v1.0).
+- Stuck on the MI logo → the charger branch never fired; confirm `/proc/cmdline` contains `androidboot.mode=charger` or `poweroff_charging`.
 </details>
 
 ---
@@ -336,13 +347,13 @@ The glyph table is generated (`src/ui_font.h` is a build artifact):
 
 ```sh
 python3 tools/gen_ui_font.py src/bootmenu.c src/ui_font.h
-# needs PIL + Noto Sans CJK SC Medium; charset is scanned from the source
+# needs PIL + Kirk Mono Regular + MiSans; charset is scanned from the source
 ```
 
 | Path | Contents |
 | --- | --- |
 | `src/bootmenu.c` | Main program (DRM, input, glass rendering, config, theme, flashing) |
-| `src/ui_font.h` | Generated fonts: 64px body face + 128px hero face (4bpp, Noto Sans CJK SC Medium) |
+| `src/ui_font.h` | Generated fonts: 64px body face + 128px hero face (4bpp, Kirk Mono + MiSans) |
 | `src/bootmenu_wrapper.sh` | Mounts `/data`, starts the menu, `exec`s the real recovery on exit |
 | `src/inject.py` | Patches `init.recovery.service.rc` in the ramdisk |
 | `src/unpack_bootimg.py` / `pack_bootimg.py` | Boot image unpack / repack |

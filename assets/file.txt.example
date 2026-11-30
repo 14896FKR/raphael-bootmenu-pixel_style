@@ -6,9 +6,10 @@
 # 只能滑动切换，点按无效，绝不会刷写任何分区（第一次安装时可用它验机）。
 # 也可以在本文件最后单独写一行  test （写 text 也认）强制进入测试模式。
 #
-# 【如何调出菜单】BootMenu（含橙狐）常驻在 recovery 分区：
-#   平时正常开机直接进入当前系统；想切换系统时重启到 recovery
-#   （关机后按 电源+音量上，或在系统里执行 adb reboot recovery）即可看到菜单。
+# 【如何调出菜单】BootMenu 刷在 boot 分区，开机就是菜单，不用按键：
+#   每次开机屏幕一亮就进菜单；选好系统后它把该系统的 boot.img 写进
+#   recovery 分区、dtbo.img 写进 dtbo 分区，再写 misc 的 boot-recovery 并重启，
+#   起来的就是你选的那个系统。
 #
 # ===== 一、系统启动项 =====
 # 格式: 启动名称|boot.img路径|dtbo.img路径|图标图片|参数
@@ -18,11 +19,11 @@
 #     也可以写成 icon=/setboot/icons/hyperos.png
 #   · 第 5 段是该系统单独的分区参数，分号分隔：
 #     boot=recovery;dtbo=dtbo;reboot=recovery
-#     （不写就用全局 boot_target / dtbo_target / reboot_to）
+#     （不写就用全局 boot_target / dtbo_target / reboot_to，默认都是 recovery / dtbo / recovery）
 #   · 以 # 或 ; 开头的行为注释，系统数量没有上限，超出会自动滚动
 #   · 没写图标的系统，卡片上显示系统名首字的字母块
-HyperOS 2.0|/setboot/hyperos/boot.img|/setboot/hyperos/dtbo.img|/setboot/icons/hyperos.png|boot=recovery;reboot=recovery
-Windows 11 ARM|/setboot/win11/boot.img||/setboot/icons/win11.png|boot=boot;reboot=system
+HyperOS 2.0|/setboot/hyperos/boot.img|/setboot/hyperos/dtbo.img|/setboot/icons/hyperos.png
+Windows 11 ARM|/setboot/win11/boot.img||/setboot/icons/win11.png
 Ubuntu 24.04|/setboot/ubuntu/boot.img|/setboot/ubuntu/dtbo.img|/setboot/icons/ubuntu.png
 iOS 16|/setboot/ios/boot.img||/setboot/icons/ios.png
 
@@ -35,14 +36,13 @@ default=HyperOS 2.0
 # default=1
 
 # ---- 分区目标（v1.0 新增）----
-# boot.img 刷到哪个分区。BootMenu 本体常驻 recovery 分区，所以默认写 boot：
-#   刷完后正常重启，boot 分区里的目标系统就会起来，菜单本身不受影响。
-#   也可以写 recovery —— 那样会覆盖掉 BootMenu 自己，除非你另有引导方式，慎用。
-boot_target=boot
+# boot.img 刷到哪个分区。BootMenu 本体占着 boot 分区，所以系统镜像默认写 recovery：
+boot_target=recovery
 # dtbo.img 目标分区，一般就是 dtbo
 dtbo_target=dtbo
-# 刷完之后重启到哪里：system（默认，启动刚刷的系统）/ recovery / fastboot / edl / poweroff
-reboot_to=system
+# 刷完之后重启到哪里：recovery（默认，写 misc 的 boot-recovery 后重启，直接进刚写入的系统）
+#   也可以填 system / fastboot / edl / poweroff
+reboot_to=recovery
 # 也可以直接写设备节点，例如 boot_target=/dev/block/bootdevice/by-name/boot
 
 # GRUB 风格主题文件（可选）。不指定时自动尝试 /data/setboot/theme.conf
