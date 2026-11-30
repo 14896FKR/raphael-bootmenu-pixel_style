@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <sys/mman.h>
+#include <sys/mount.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/reboot.h>
@@ -38,7 +39,9 @@
 #include <drm/drm_mode.h>
 #include <drm/drm_fourcc.h>
 #include <stdint.h>
+#include <math.h>
 #include "stb_image.h"
+#include "ui_font.h"
 
 #ifndef DRM_MODE_CONNECTED
 #define DRM_MODE_CONNECTED 1
@@ -62,6 +65,38 @@ static void bm_log(const char *fmt, ...) {
     }
 }
 
+#ifdef FIRST_STAGE_CHARGER
+/* Android first-stage ramdisk: /dev, /sys, /proc are not mounted yet when
+   /first_stage.sh runs.  Mount them best-effort (already mounted -> EBUSY). */
+static void first_stage_mounts(void) {
+    mkdir("/dev", 0755);
+    mkdir("/sys", 0755);
+    mkdir("/proc", 0755);
+    mkdir("/tmp", 0777);
+    mount("devtmpfs", "/dev", "devtmpfs", 0, "");
+    mount("sysfs", "/sys", "sysfs", 0, "");
+    mount("proc", "/proc", "proc", 0, "");
+    mount("tmpfs", "/tmp", "tmpfs", 0, "mode=777");
+}
+#endif
+
+/* In charger boot the wrapper may not have mounted /data yet; without it the
+   config is unreadable and the countdown / default entry silently disappear. */
+static void ensure_data_mounted(void) {
+    if (access("/data/setboot/file.txt", R_OK) == 0) return;
+    mkdir("/data", 0777);
+    const char *devs[] = {
+        "/dev/block/bootdevice/by-name/userdata",
+        "/dev/block/by-name/userdata",
+        "/dev/block/platform/soc/1d84000.ufshc/by-name/userdata",
+    };
+    for (unsigned i = 0; i < sizeof(devs) / sizeof(devs[0]); i++) {
+        if (mount(devs[i], "/data", "f2fs", 0, "") == 0 ||
+            mount(devs[i], "/data", "ext4", 0, "") == 0)
+            break;
+    }
+}
+
 /* Try to set SELinux permissive */
 static void set_selinux_permissive(void) {
     int fd = open("/sys/fs/selinux/enforce", O_WRONLY);
@@ -78,19 +113,24 @@ static void set_selinux_permissive(void) {
 #define CONFIG_PATH     "/data/setboot/file.txt"
 #define FONT_PATH       "/data/setboot/font.hex"
 #define THEME_AUTO_PATH "/data/setboot/theme.conf"
+#define BOOT_DEV        "/dev/block/bootdevice/by-name/boot"
 #define RECOVERY_DEV    "/dev/block/bootdevice/by-name/recovery"
 #define DTBO_DEV        "/dev/block/bootdevice/by-name/dtbo"
 #define MISC_DEV        "/dev/block/bootdevice/by-name/misc"
-#define BOOTMENU_VERSION "0.8"
+#define BOOTMENU_VERSION "1.0"
 
 /* Menu item types */
-enum { ITEM_ROM = 0, ITEM_RECOVERY, ITEM_FASTBOOT, ITEM_EDL, ITEM_REBOOT, ITEM_POWEROFF };
+enum { ITEM_ROM = 0, ITEM_RECOVERY, ITEM_FASTBOOT, ITEM_EDL, ITEM_REBOOT,
+       ITEM_POWEROFF, ITEM_CHARGE, ITEM_DEMO };   /* DEMO = test-mode entry */
+enum { STYLE_GLASS = 0, STYLE_CLASSIC = 1 };     /* v1.0 light glass / legacy dark */
 
 /* ============ Framebuffer ============ */
 static int fb_fd = -1;
 static struct fb_var_screeninfo fb_vinfo;
 static struct fb_fix_screeninfo fb_finfo;
 static unsigned char *fb_mem = NULL;
+static uint32_t drm_dpms_prop = 0;   /* connector DPMS property id */
+static unsigned char *canvas = NULL;   /* software back buffer: full frame lives here */
 static int fb_size = 0;
 static int fb_bpp = 32;
 static int fb_width = 0;
@@ -265,7 +305,11 @@ static int drm_init(void) {
                chosen_format == DRM_FORMAT_XBGR8888 ? "XBGR8888" : "XRGB8888");
         /* Drawing always goes to buffer 1 (back) initially; buffer 0 is
            displayed by the initial SETCRTC (zeroed = black) */
-        fb_mem = drm_bufs[1];
+        if (!canvas) {
+            canvas = malloc(fb_size);
+            if (canvas) memset(canvas, 0, fb_size);
+        }
+        fb_mem = canvas ? canvas : drm_bufs[1];
 
         /* Set CRTC with first buffer. Do disable->enable cycle to cleanly
            take over from bootloader continuous splash */
@@ -332,6 +376,7 @@ static int drm_init(void) {
                                 setp.obj_type = DRM_MODE_OBJECT_CONNECTOR;
                                 setp.prop_id = prop_ids[pi];
                                 setp.value = 0; /* DRM_MODE_DPMS_ON */
+                                drm_dpms_prop = prop_ids[pi];
                                 int ret = ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_SETPROPERTY, &setp);
                                 bm_log("[BootMenu] DRM: DPMS set ON: %s\n",
                                        ret < 0 ? strerror(errno) : "ok");
@@ -407,7 +452,8 @@ static void drm_flush(void) {
     if (!display_is_drm || drm_fd < 0) return;
     int back = 1 - drm_front;
     if (drm_fb_ids[back] == 0 || !drm_bufs[back]) return;
-    msync(drm_bufs[back], fb_size, MS_SYNC);
+    if (canvas) memcpy(drm_bufs[back], canvas, fb_size);
+    else msync(drm_bufs[back], fb_size, MS_SYNC);
     struct drm_mode_crtc_page_flip pf;
     memset(&pf, 0, sizeof(pf));
     pf.crtc_id = drm_crtc_id;
@@ -457,11 +503,13 @@ static void drm_flush(void) {
         }
     }
     drm_front = back;
-    fb_mem = drm_bufs[1 - drm_front];
-    memset(fb_mem, 0, fb_size);
+    if (!canvas) {
+        fb_mem = drm_bufs[1 - drm_front];
+        memset(fb_mem, 0, fb_size);
+    }
 }
 
-/* Color palette (RGB) */
+/* Color palette (RGB) — legacy dark "classic" theme */
 #define COLOR_BG_TOP      0x1a1a2e
 #define COLOR_BG_BOT      0x16213e
 #define COLOR_PANEL       0x0f3460
@@ -477,12 +525,30 @@ static void drm_flush(void) {
 #define COLOR_STATUS_ERR  0xf44336
 #define COLOR_ACTION      0x2b6f8e
 
+/* v1.0 default "glass" palette (light, iOS-like, matches the reference design) */
+#define G_BG_TOP      0xdff4fb   /* pale cyan   */
+#define G_BG_MID      0xf2f1fc   /* lavender white */
+#define G_BG_BOT      0xeaf0fd
+#define G_CARD        0xffffff
+#define G_CARD_ALPHA  208
+#define G_CARD_BORDER 0xdbe5f1
+#define G_TEXT        0x1a2230
+#define G_TEXT_DIM    0x77828f
+#define G_ACCENT      0x2f8fe8
+#define G_ACCENT_SOFT 0xd9e9fb
+#define G_SHADOW      0xaebdd0
+#define G_OK          0x34c759
+
 /* Runtime theme colors (overridable via theme.conf) */
-static unsigned int T_bg_top = COLOR_BG_TOP, T_bg_bot = COLOR_BG_BOT;
-static unsigned int T_panel = COLOR_PANEL, T_border = COLOR_PANEL_BORDER;
-static unsigned int T_text = COLOR_TEXT, T_dim = COLOR_TEXT_DIM;
-static unsigned int T_hi = COLOR_HIGHLIGHT, T_hi_text = COLOR_HIGHLIGHT_TEXT;
-static unsigned int T_title = COLOR_TITLE, T_accent = COLOR_HIGHLIGHT;
+static unsigned int T_bg_top = G_BG_TOP, T_bg_bot = G_BG_BOT;
+static unsigned int T_panel = G_CARD, T_border = G_CARD_BORDER;
+static unsigned int T_text = G_TEXT, T_dim = G_TEXT_DIM;
+static unsigned int T_hi = G_ACCENT, T_hi_text = 0xffffff;
+static unsigned int T_title = G_TEXT, T_accent = G_ACCENT;
+static unsigned int T_accent_soft = G_ACCENT_SOFT, T_shadow = G_SHADOW;
+static int T_card_alpha = G_CARD_ALPHA;   /* glass card fill opacity 0..255 */
+static int T_shadow_alpha = 42;
+static int ui_style = STYLE_GLASS;     /* glass = v1.0 default, classic = v0.x */
 
 /* Desktop background image (RGB, scaled to screen); NULL = gradient */
 static unsigned char *bg_buf = NULL;
@@ -493,18 +559,41 @@ static char   cfg_default_name[MAX_NAME_LEN] = "";
 static char   cfg_theme_path[MAX_PATH_LEN] = "";
 static int    rom_count = 0;            /* number of ROM entries (before actions) */
 static int    default_item_idx = -1;    /* resolved default ROM index */
+/* v1.0: default flash targets + test mode */
+static char   cfg_boot_dst[32]   = "boot";      /* boot.img target; BootMenu itself lives in recovery */
+static char   cfg_dtbo_dst[32]   = "dtbo";
+static char   cfg_reboot_to[32]  = "system";    /* system = boot the flashed system */
+static int    test_mode = 0;                    /* no config / trailing "test" */
+static int    test_mode_reason = 0;             /* 1 = no config file, 2 = config requested */
+#ifndef EXIT_ON_ADV
+#define EXIT_ON_ADV 0           /* 0 = advanced panel, 1 = the card exits the menu */
+#endif
+static int    charger_boot = 0;                 /* booted into off-mode charging */
+static int    cfg_force_charge = 0;              /* config: charge=1, for testing */
+static int    cfg_debug = 0;                     /* config: debug=1 -> show touch HUD */
+static int    cfg_charge_off = 15;               /* config: charge_off=sec, 0 = never */
 
 /* Battery */
 static int    battery_pct = -1;
 static int    battery_charging = 0;
+static int    battery_raw_charging = 0;   /* real hardware state, no forcing */
+static int    battery_src = 0;
+static int    charge_cable = 1;   /* a charger cable is attached (usb/online) */
+static int    charge_page_charging = 1;   /* what the charge page should draw */
 
 /* ============ Menu Entry ============ */
 typedef struct {
     char name[MAX_NAME_LEN];
     char boot_img[MAX_PATH_LEN];
     char dtbo_img[MAX_PATH_LEN];
+    char icon[MAX_PATH_LEN];      /* optional icon image for ROM entries */
+    char boot_dst[32];            /* per-entry override: boot / recovery / dtbo */
+    char dtbo_dst[32];
+    char reboot_to[32];           /* recovery / system */
     int  type;   /* ITEM_ROM / ITEM_RECOVERY / ... */
     int  valid;
+    unsigned char *icon_buf;      /* decoded RGB, lazily loaded */
+    int  icon_w, icon_h;
 } boot_entry_t;
 
 static boot_entry_t *entries = NULL;   /* dynamic: unlimited number of systems */
@@ -940,6 +1029,8 @@ static void draw_gradient_bg(void) {
     }
 }
 
+
+
 /* Blend a solid color over existing pixels (alpha 0..255). Used over a photo bg. */
 static void fill_rect_alpha(int x, int y, int w, int h, unsigned int color, int alpha) {
     if (alpha >= 255) { fill_rect(x, y, w, h, color); return; }
@@ -961,8 +1052,673 @@ static void fill_rect_alpha(int x, int y, int w, int h, unsigned int color, int 
     }
 }
 
-/* Draw the desktop background: image + dark scrim, or themed gradient */
+/* ============ v1.0 UI primitives (glass style) ============ */
+
+/* Blend one pixel (used by rounded shapes / text / icons) */
+static inline void blend_px(int x, int y, unsigned int color, int alpha) {
+    if (alpha <= 0) return;
+    if (x < 0 || x >= fb_width || y < 0 || y >= fb_height) return;
+    if (alpha >= 255) { put_pixel(x, y, color); return; }
+    unsigned char cr = (color >> 16) & 0xFF, cg = (color >> 8) & 0xFF, cb = color & 0xFF;
+    unsigned char *p = fb_mem + y * fb_line_length + x * (fb_bpp / 8);
+    unsigned char r, g, b;
+    if (fb_bpp == 32 && display_is_drm) { r = p[0]; g = p[1]; b = p[2]; }
+    else { b = p[0]; g = p[1]; r = p[2]; }
+    r = (cr * alpha + r * (255 - alpha)) / 255;
+    g = (cg * alpha + g * (255 - alpha)) / 255;
+    b = (cb * alpha + b * (255 - alpha)) / 255;
+    if (fb_bpp == 32 && display_is_drm) { p[0]=r; p[1]=g; p[2]=b; p[3]=0xFF; }
+    else { p[0]=b; p[1]=g; p[2]=r; if (fb_bpp==32) p[3]=0xFF; }
+}
+
+/* Horizontal inset of a rounded rect at local row y (h rows, radius r) */
+static double rr_inset(int y, int h, int r) {
+    if (r <= 0) return 0.0;
+    double dy;
+    if (y < r) dy = (double)r - y - 0.5;
+    else if (y >= h - r) dy = (double)y - (h - r) + 0.5;
+    else return 0.0;
+    if (dy >= (double)r) return (double)r;
+    return (double)r - sqrt((double)r * r - dy * dy);
+}
+
+/* Filled rounded rectangle with alpha */
+static void rrect(int x, int y, int w, int h, int r, unsigned int color, int alpha) {
+    if (w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    for (int j = 0; j < h; j++) {
+        int in = (int)(rr_inset(j, h, r) + 0.999);
+        int xx = x + in, ww = w - in * 2;
+        if (ww <= 0) continue;
+        fill_rect_alpha(xx, y + j, ww, 1, color, alpha);
+        /* soften the two edge pixels of the curve */
+        if (in > 0) {
+            int half = (int)((rr_inset(j, h, r) - (double)(in - 1)) * 255.0);
+            if (half > 0) {
+                blend_px(xx - 1, y + j, color, alpha * half / 255);
+                blend_px(xx + ww, y + j, color, alpha * half / 255);
+            }
+        }
+    }
+}
+
+/* Rounded rectangle outline */
+static void rrect_stroke(int x, int y, int w, int h, int r, unsigned int color, int thick, int alpha) {
+    if (thick <= 0) return;
+    if (thick > h / 2) thick = h / 2;
+    for (int k = 0; k < thick; k++) {
+        int ww = w - k * 2, hh = h - k * 2;
+        int rr2 = r - k; if (rr2 < 0) rr2 = 0;
+        if (ww <= 0 || hh <= 0) break;
+        for (int j = 0; j < hh; j++) {
+            int in = (int)(rr_inset(j, hh, rr2) + 0.999);
+            int xx = x + k + in;
+            int span = ww - in * 2;
+            if (span <= 0) continue;
+            /* only the top/bottom row of the band, or the left/right 1px columns */
+            if (j == 0 || j == hh - 1) {
+                fill_rect_alpha(xx, y + k + j, span, 1, color, alpha);
+            } else {
+                blend_px(xx, y + k + j, color, alpha);
+                blend_px(xx + span - 1, y + k + j, color, alpha);
+            }
+        }
+    }
+}
+
+/* Frosted glass card (cheap): solid sheet + faint background tint blocks. */
+
+
+
+/* Soft drop shadow: one offset rounded rect with low alpha (ARM friendly) */
+static void rrect_shadow(int x, int y, int w, int h, int r, int spread, int alpha) {
+    rrect(x - spread / 2, y + spread, w + spread, h + spread, r + spread / 2, T_shadow, alpha);
+}
+
+/* Soft radial glow (for the charge screen / boot animation) */
+static void glow_circle(int cx, int cy, int radius, unsigned int color, int max_alpha) {
+    for (int y = -radius; y <= radius; y++) {
+        int yy = cy + y;
+        if (yy < 0 || yy >= fb_height) continue;
+        for (int x = -radius; x <= radius; x++) {
+            int xx = cx + x;
+            if (xx < 0 || xx >= fb_width) continue;
+            double d = sqrt((double)x * x + (double)y * y) / (double)radius;
+            if (d >= 1.0) continue;
+            double a = 1.0 - d;
+            int al = (int)(a * a * max_alpha);
+            if (al > 0) blend_px(xx, yy, color, al);
+        }
+    }
+}
+
+static void fill_circle(int cx, int cy, int r, unsigned int color, int alpha) {
+    for (int y = -r; y <= r; y++) {
+        double dy = (double)y;
+        int half = (int)sqrt((double)r * r - dy * dy);
+        fill_rect_alpha(cx - half, cy + y, half * 2 + 1, 1, color, alpha);
+    }
+}
+
+static void fill_ellipse(int cx, int cy, int rx, int ry, unsigned int color, int alpha) {
+    for (int y = -ry; y <= ry; y++) {
+        double k = (double)y / (double)ry;
+        int half = (int)((double)rx * sqrt(1.0 - k * k));
+        if (half < 0) continue;
+        fill_rect_alpha(cx - half, cy + y, half * 2 + 1, 1, color, alpha);
+    }
+}
+
+static void thick_line(int x0, int y0, int x1, int y1, int thick, unsigned int color, int alpha) {
+    int dx = abs(x1 - x0), dy = abs(y1 - y0);
+    int steps = dx > dy ? dx : dy;
+    if (steps <= 0) { fill_circle(x0, y0, thick / 2, color, alpha); return; }
+    for (int i = 0; i <= steps; i++) {
+        int x = x0 + (x1 - x0) * i / steps;
+        int y = y0 + (y1 - y0) * i / steps;
+        fill_circle(x, y, thick / 2, color, alpha);
+    }
+}
+
+/* Arc sweep (used by the boot animation ring / spinner) */
+static void draw_arc(int cx, int cy, int r, int thick, int a0, int a1, unsigned int color, int alpha) {
+    if (a1 < a0) { int t = a0; a0 = a1; a1 = t; }
+    if (r <= 0) return;
+    int steps = (a1 - a0) * 2 + 8;
+    for (int i = 0; i <= steps; i++) {
+        double deg = a0 + (double)(a1 - a0) * i / steps;
+        double rad = deg * 3.14159265358979 / 180.0;
+        int x = cx + (int)(cos(rad) * r);
+        int y = cy + (int)(sin(rad) * r);
+        fill_circle(x, y, thick, color, alpha);
+    }
+}
+
+/* ============ v1.0 text: two antialiased faces (Noto Sans CJK SC Medium) ============ */
+
+static const ui_glyph_t *ui_find_glyph(unsigned int cp) {
+    for (int i = 0; i < UI_FONT_GLYPH_COUNT; i++)
+        if (ui_font_index[i].cp == cp) return &ui_font_index[i];
+    return NULL;
+}
+
+static const ui_glyph_t *ui_find_glyph_big(unsigned int cp) {
+    for (int i = 0; i < UI_FONT_BIG_GLYPH_COUNT; i++)
+        if (ui_font_big_index[i].cp == cp) return &ui_font_big_index[i];
+    return NULL;
+}
+
+/* px is the wanted ink height of a CJK glyph; the advance comes from the real
+ * font metrics so there is no artificial letter spacing. */
+static int ui_char_w(unsigned int cp, int px) {
+    const ui_glyph_t *g = ui_find_glyph(cp);
+    int adv = g ? g->adv : 40;
+    return adv * px / UI_FONT_INK_PX;
+}
+
+static int ui_text_w(const char *str, int px) {
+    const unsigned char *p = (const unsigned char *)str;
+    const unsigned char *end = p + strlen(str);
+    int w = 0;
+    while (p < end) {
+        unsigned int cp;
+        if (utf8_decode(&p, end, &cp) < 0) break;
+        w += ui_char_w(cp, px);
+    }
+    return w;
+}
+
+/* Draw one unknown codepoint using the legacy 16px bitmap, scaled up */
+static void ui_draw_fallback(int x, int y, unsigned int cp, unsigned int color, int px) {
+    const unsigned char *bits = NULL;
+    int gw = 16, gh = 16;
+    if (cp < 128) { bits = font8x16[cp]; gw = 8; }
+    else {
+        for (int i = 0; i < ext_glyph_count; i++)
+            if (ext_glyphs[i].codepoint == cp) { bits = ext_glyphs[i].data; gw = ext_glyphs[i].width; break; }
+        if (!bits) { rrect_stroke(x, y + 2, px - 4, px - 4, 4, color, 1, 120); return; }
+    }
+    int cell = px > 16 ? px : 16;
+    for (int row = 0; row < 16; row++) {
+        int y0 = y + row * cell / 16, y1 = y + (row + 1) * cell / 16;
+        if (y1 <= y0) y1 = y0 + 1;
+        for (int col = 0; col < gw; col++) {
+            int on;
+            if (gw == 8) on = bits[row] & (0x80 >> col);
+            else on = ((unsigned short)(bits[row*2] << 8 | bits[row*2+1])) & (0x8000 >> col);
+            if (!on) continue;
+            int x0 = x + col * cell / gw, x1 = x + (col + 1) * cell / gw;
+            if (x1 <= x0) x1 = x0 + 1;
+            fill_rect_alpha(x0, y0, x1 - x0, y1 - y0, color, 255);
+        }
+    }
+}
+
+/* Scale one glyph from a face into the framebuffer. y is the ink top. */
+static void ui_blit_face(const unsigned char *blob, const ui_glyph_t *g,
+                         int x, int y, int px, int cell, int ink_px, int ink_top,
+                         unsigned int color) {
+    int box = px * cell / ink_px;          /* em box in device pixels */
+    if (box < 1) box = 1;
+    int tw = (g->w * box + cell - 1) / cell;
+    int th = (g->h * box + cell - 1) / cell;
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    int ox = x + (g->xoff * box) / cell;
+    int oy = y + ((g->yoff - ink_top) * box) / cell;
+    int rowb = (g->w + 1) / 2;
+    for (int sy = 0; sy < g->h; sy++) {
+        int y0 = oy + sy * th / g->h;
+        int y1 = oy + (sy + 1) * th / g->h;
+        if (y1 <= y0) y1 = y0 + 1;
+        /* merge equal-alpha runs into one rect: far fewer blend calls */
+        int rs = 0, re = 0, ra = 0;
+        for (int sx = 0; sx < g->w; sx++) {
+            unsigned char byte = blob[g->off + sy * rowb + sx / 2];
+            int a = (sx & 1) ? (byte & 0x0F) * 17 : (byte >> 4) * 17;
+            int x0 = ox + sx * tw / g->w;
+            int x1 = ox + (sx + 1) * tw / g->w;
+            if (x1 <= x0) x1 = x0 + 1;
+            if (a == ra && rs != 0) { re = x1; }
+            else {
+                if (ra > 0 && re > rs) fill_rect_alpha(rs, y0, re - rs, y1 - y0, color, ra);
+                rs = x0; re = x1; ra = a;
+            }
+        }
+        if (ra > 0 && re > rs) fill_rect_alpha(rs, y0, re - rs, y1 - y0, color, ra);
+    }
+}
+
+/* Draw UTF-8 text with the main face */
+static void ui_text(int x, int y, const char *str, unsigned int color, int px) {
+    if (px < 6) px = 6;
+    const unsigned char *p = (const unsigned char *)str;
+    const unsigned char *end = p + strlen(str);
+    int cx = x;
+    while (p < end) {
+        unsigned int cp;
+        if (utf8_decode(&p, end, &cp) < 0) break;
+        const ui_glyph_t *g = ui_find_glyph(cp);
+        if (!g) {
+            ui_draw_fallback(cx, y, cp, color, px);
+            cx += 14 * px / UI_FONT_INK_PX;
+            continue;
+        }
+        ui_blit_face(ui_font_blob, g, cx, y, px,
+                     UI_FONT_H_PX, UI_FONT_INK_PX, UI_FONT_INK_TOP, color);
+        cx += g->adv * px / UI_FONT_INK_PX;
+    }
+}
+
+/* Draw UTF-8 text with the big face (falls back to the main face) */
+static void ui_text_big(int x, int y, const char *str, unsigned int color, int px) {
+    if (px < 6) px = 6;
+    const unsigned char *p = (const unsigned char *)str;
+    const unsigned char *end = p + strlen(str);
+    int cx = x;
+    while (p < end) {
+        unsigned int cp;
+        if (utf8_decode(&p, end, &cp) < 0) break;
+        const ui_glyph_t *g = ui_find_glyph_big(cp);
+        if (g) {
+            ui_blit_face(ui_font_big_blob, g, cx, y, px,
+                         UI_FONT_BIG_H_PX, UI_FONT_BIG_INK_PX, UI_FONT_BIG_INK_TOP, color);
+            cx += g->adv * px / UI_FONT_BIG_INK_PX;
+        } else {
+            const ui_glyph_t *m = ui_find_glyph(cp);
+            if (m) {
+                ui_blit_face(ui_font_blob, m, cx, y, px,
+                             UI_FONT_H_PX, UI_FONT_INK_PX, UI_FONT_INK_TOP, color);
+                cx += m->adv * px / UI_FONT_INK_PX;
+            } else {
+                ui_draw_fallback(cx, y, cp, color, px);
+                cx += 14 * px / UI_FONT_INK_PX;
+            }
+        }
+    }
+}
+
+static int ui_text_big_w(const char *str, int px) {
+    const unsigned char *p = (const unsigned char *)str;
+    const unsigned char *end = p + strlen(str);
+    int w = 0;
+    while (p < end) {
+        unsigned int cp;
+        if (utf8_decode(&p, end, &cp) < 0) break;
+        const ui_glyph_t *g = ui_find_glyph_big(cp);
+        if (g) w += g->adv * px / UI_FONT_BIG_INK_PX;
+        else w += ui_char_w(cp, px);
+    }
+    return w;
+}
+
+static void ui_text_centered(int cx, int y, const char *str, unsigned int color, int px) {
+    ui_text(cx - ui_text_w(str, px) / 2, y, str, color, px);
+}
+
+static void ui_text_big_centered(int cx, int y, const char *str, unsigned int color, int px) {
+    ui_text_big(cx - ui_text_big_w(str, px) / 2, y, str, color, px);
+}
+
+/* Truncation: drop trailing characters until the line fits maxw */
+static void ui_text_fit(int x, int y, const char *str, unsigned int color, int px, int maxw) {
+    char buf[160];
+    strncpy(buf, str, sizeof(buf) - 1); buf[sizeof(buf) - 1] = '\0';
+    int len = (int)strlen(buf);
+    while (len > 0 && ui_text_w(buf, px) > maxw) {
+        len--;
+        while (len > 0 && (buf[len] & 0xC0) == 0x80) len--;
+        buf[len] = '\0';
+    }
+    ui_text(x, y, buf, color, px);
+}
+
+/* Letter-spaced caption ("TRIPLE BOOT" style) */
+static void ui_text_spaced(int cx, int y, const char *str, unsigned int color, int px, int extra) {
+    const unsigned char *p = (const unsigned char *)str;
+    const unsigned char *end = p + strlen(str);
+    int total = 0, n = 0;
+    while (p < end) { unsigned int cp; if (utf8_decode(&p, end, &cp) < 0) break; total += ui_char_w(cp, px); n++; }
+    p = (const unsigned char *)str;
+    int x = cx - (total + extra * (n - 1)) / 2;
+    while (p < end) {
+        unsigned int cp;
+        if (utf8_decode(&p, end, &cp) < 0) break;
+        const ui_glyph_t *g = ui_find_glyph(cp);
+        if (g) {
+            ui_blit_face(ui_font_blob, g, x, y, px,
+                         UI_FONT_H_PX, UI_FONT_INK_PX, UI_FONT_INK_TOP, color);
+            x += g->adv * px / UI_FONT_INK_PX;
+        } else {
+            ui_draw_fallback(x, y, cp, color, px);
+            x += 14 * px / UI_FONT_INK_PX;
+        }
+        x += extra;
+    }
+}
+
+/* v1.0 glass wallpaper: pale cyan -> white -> lavender, with two soft glows.
+ * Rendered once into a cache because it is a per-pixel gradient. */
+static unsigned char *glass_bg = NULL;
+
+static unsigned char lerp_u8(unsigned char a, unsigned char b, double t) {
+    if (t < 0) t = 0; if (t > 1) t = 1;
+    return (unsigned char)(a + (b - a) * t);
+}
+
+
+
+static void ensure_glass_bg(void) {
+    if (glass_bg || fb_width <= 0 || fb_height <= 0) return;
+    glass_bg = malloc((size_t)fb_width * fb_height * 3);
+    if (!glass_bg) return;
+    const double cx1 = 0.12, cy1 = 0.06, r1 = 0.62;   /* cyan glow, top-left  */
+    const double cx2 = 0.92, cy2 = 0.78, r2 = 0.78;   /* lavender glow, bottom-right */
+    for (int y = 0; y < fb_height; y++) {
+        double ny = (double)y / fb_height;
+        for (int x = 0; x < fb_width; x++) {
+            double nx = (double)x / fb_width;
+            double t = nx * 0.35 + ny * 0.75;
+            unsigned char br = lerp_u8(0xf7, 0xee, t);
+            unsigned char bg = lerp_u8(0xf8, 0xea, t);
+            unsigned char bb = lerp_u8(0xfd, 0xfb, t);
+            double d1 = ((nx - cx1) * (nx - cx1) + (ny - cy1) * (ny - cy1)) / (r1 * r1);
+            double w1 = d1 < 1.0 ? (1.0 - d1) : 0.0;
+            w1 = w1 * w1 * 0.55;
+            br = (unsigned char)(br * (1.0 - w1) + 0xc9 * w1);
+            bg = (unsigned char)(bg * (1.0 - w1) + 0xef * w1);
+            bb = (unsigned char)(bb * (1.0 - w1) + 0xfa * w1);
+            double d2 = ((nx - cx2) * (nx - cx2) + (ny - cy2) * (ny - cy2)) / (r2 * r2);
+            double w2 = d2 < 1.0 ? (1.0 - d2) : 0.0;
+            w2 = w2 * w2 * 0.42;
+            br = (unsigned char)(br * (1.0 - w2) + 0xe4 * w2);
+            bg = (unsigned char)(bg * (1.0 - w2) + 0xdc * w2);
+            bb = (unsigned char)(bb * (1.0 - w2) + 0xfa * w2);
+            unsigned char *dp = &glass_bg[((size_t)y * fb_width + x) * 3];
+            dp[0] = br; dp[1] = bg; dp[2] = bb;
+        }
+    }
+}
+static void draw_glass_bg(void) {
+    ensure_glass_bg();
+    if (!glass_bg) { fill_rect(0, 0, fb_width, fb_height, 0xf0f2fb); return; }
+    if (fb_bpp == 32) {
+        int swap = !display_is_drm;
+        for (int y = 0; y < fb_height; y++) {
+            const unsigned char *src = glass_bg + (size_t)y * fb_width * 3;
+            unsigned char *dst = fb_mem + (size_t)y * fb_line_length;
+            if (swap) {
+                for (int x = 0; x < fb_width; x++) {
+                    dst[x*4] = src[x*3+2]; dst[x*4+1] = src[x*3+1];
+                    dst[x*4+2] = src[x*3]; dst[x*4+3] = 0xFF;
+                }
+            } else {
+                for (int x = 0; x < fb_width; x++) {
+                    dst[x*4] = src[x*3]; dst[x*4+1] = src[x*3+1];
+                    dst[x*4+2] = src[x*3+2]; dst[x*4+3] = 0xFF;
+                }
+            }
+        }
+    } else {
+        for (int y = 0; y < fb_height; y++) {
+            const unsigned char *src = glass_bg + (size_t)y * fb_width * 3;
+            for (int x = 0; x < fb_width; x++)
+                put_pixel(x, y, ((unsigned int)src[x*3] << 16) |
+                               ((unsigned int)src[x*3+1] << 8) |
+                               (unsigned int)src[x*3+2]);
+        }
+    }
+}
+
+/* Frosted glass card (cheap): solid sheet + faint background tint blocks. */
+static void rrect_blur(int x, int y, int w, int h, int r, int white_a) {
+    rrect(x, y, w, h, r, 0xffffff, white_a);
+    if (!glass_bg || w <= 0 || h <= 0) return;
+    if (r > w / 2) r = w / 2;
+    if (r > h / 2) r = h / 2;
+    /* horizontal tint bands: the background is a vertical gradient, so a
+       per-row colour (sampled at the card centre) reads as real glass and
+       never shows block edges */
+    const int B = 8;
+    int tint = 22;
+    int cx = x + w / 2;
+    for (int j = 0; j < h; j += B) {
+        int bh = B; if (j + bh > h) bh = h - j;
+        /* use the widest inset of the whole band so nothing spills past the
+           rounded corner (this was the square bump seen on the right edge) */
+        int in = (int)(rr_inset(j + bh - 1, h, r) + 0.999);
+        int ww = w - 2 * in;
+        if (ww <= 0) continue;
+        int cy = y + j + bh / 2;
+        if (cy < 0 || cy >= fb_height) continue;
+        if (cx < 0 || cx >= fb_width) continue;
+        const unsigned char *q = &glass_bg[((size_t)cy * fb_width + cx) * 3];
+        fill_rect_alpha(x + in, y + j, ww, bh,
+                        ((unsigned int)q[0] << 16) | ((unsigned int)q[1] << 8) | q[2], tint);
+    }
+    rrect_stroke(x, y, w, h, r, 0xffffff, 1, 130);
+}
+
+
+
+
+
+/* Frosted glass card: cheap approximation -- solid white sheet plus a very
+   light tint sampled from the background, so the gradient shows through the
+   card like real frosted glass without per-pixel blur cost. */
+
+
+
+
+/* Frosted glass rounded rect.  The whole background is blurred once into a
+   coarse grid (glass_blur), cards then just read that grid: cheap per frame. */
+static unsigned char *glass_blur = NULL;
+static int blur_w = 0, blur_h = 0;
+#define BLUR_ST 8
+
+static void ensure_glass_blur(void) {
+    if (glass_blur || !glass_bg) return;
+    blur_w = fb_width / BLUR_ST; blur_h = fb_height / BLUR_ST;
+    if (blur_w < 2 || blur_h < 2) return;
+    glass_blur = malloc((size_t)blur_w * blur_h * 3);
+    if (!glass_blur) return;
+    for (int gy = 0; gy < blur_h; gy++) {
+        for (int gx = 0; gx < blur_w; gx++) {
+            int s0x = gx * BLUR_ST, s0y = gy * BLUR_ST;
+            int sr = 0, sg = 0, sb = 0;
+            for (int j = 0; j < BLUR_ST; j++) {
+                const unsigned char *q = &glass_bg[((size_t)(s0y + j) * fb_width + s0x) * 3];
+                for (int i2 = 0; i2 < BLUR_ST; i2++) {
+                    sr += q[i2 * 3]; sg += q[i2 * 3 + 1]; sb += q[i2 * 3 + 2];
+                }
+            }
+            int n = BLUR_ST * BLUR_ST;
+            unsigned char *o = &glass_blur[((size_t)gy * blur_w + gx) * 3];
+            o[0] = sr / n; o[1] = sg / n; o[2] = sb / n;
+        }
+    }
+}
+
+
+
+
+/* ============ v1.0 entry icons ============ */
+#define ICON_CACHE 256
+
+/* Load an icon file, scaled to fit ICON_CACHE box (keeps aspect ratio) */
+static unsigned char *load_icon_scaled(const char *path, int *ow, int *oh) {
+    int iw = 0, ih = 0, comp = 0;
+    unsigned char *img = stbi_load(path, &iw, &ih, &comp, 3);
+    if (!img) return NULL;
+    double sc = (double)ICON_CACHE / (iw > ih ? iw : ih);
+    if (sc > 1.0) sc = 1.0;
+    int w = (int)(iw * sc), h = (int)(ih * sc);
+    if (w < 1) w = 1; if (h < 1) h = 1;
+    unsigned char *out = malloc((size_t)w * h * 3);
+    if (!out) { stbi_image_free(img); return NULL; }
+    for (int y = 0; y < h; y++) {
+        int sy = (int)((long long)y * ih / h);
+        if (sy >= ih) sy = ih - 1;
+        for (int x = 0; x < w; x++) {
+            int sx = (int)((long long)x * iw / w);
+            if (sx >= iw) sx = iw - 1;
+            const unsigned char *sp = &img[(sy * iw + sx) * 3];
+            unsigned char *dp = &out[(y * w + x) * 3];
+            dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+        }
+    }
+    stbi_image_free(img);
+    *ow = w; *oh = h;
+    return out;
+}
+
+/* Draw already-decoded RGB pixels clipped to a rounded square */
+static void blit_rrect(const unsigned char *rgb, int iw, int ih,
+                       int x, int y, int size, int radius) {
+    if (!rgb) return;
+    int crop = iw < ih ? iw : ih;
+    int sx0 = (iw - crop) / 2, sy0 = (ih - crop) / 2;
+    for (int j = 0; j < size; j++) {
+        int in = (int)(rr_inset(j, size, radius) + 0.999);
+        int row_w = size - in * 2;
+        if (row_w <= 0) continue;
+        for (int i = in; i < size - in; i++) {
+            int sx = sx0 + (int)((long long)i * crop / size);
+            int sy = sy0 + (int)((long long)j * crop / size);
+            if (sx >= iw) sx = iw - 1;
+            if (sy >= ih) sy = ih - 1;
+            const unsigned char *sp = &rgb[(sy * iw + sx) * 3];
+            put_pixel(x + i, y + j, ((unsigned int)sp[0] << 16) |
+                                    ((unsigned int)sp[1] << 8) | sp[2]);
+        }
+    }
+}
+
+/* Procedural icons for test mode (drawn with primitives, no assets) */
+static void draw_demo_icon(int kind, int x, int y, int size) {
+    int r = size * 13 / 100;                 /* corner radius */
+    if (kind == 0) {
+        /* Android: mint tile + white/green droid */
+        rrect(x, y, size, size, r, 0xe8f7ee, 255);
+        unsigned int dg = 0x3ddc84;
+        int cx = x + size / 2, cy = y + size / 2 + size / 12;
+        int hr = size * 15 / 100;            /* head radius-ish */
+        rrect(cx - hr, cy - hr, hr * 2, hr * 2 - size / 20, hr / 2, dg, 255);
+        /* antennae */
+        thick_line(cx - hr / 2, cy - hr - size / 20, cx - hr / 2 - size / 12,
+                   cy - hr - size / 10, size / 26, dg, 255);
+        thick_line(cx + hr / 2, cy - hr - size / 20, cx + hr / 2 + size / 12,
+                   cy - hr - size / 10, size / 26, dg, 255);
+        /* eyes */
+        fill_circle(cx - hr / 2, cy - hr / 4, size / 32, 0xffffff, 255);
+        fill_circle(cx + hr / 2, cy - hr / 4, size / 32, 0xffffff, 255);
+        /* body */
+        rrect(cx - hr - size / 40, cy + hr * 2 / 3, hr * 2 + size / 20,
+              size / 3, size / 20, dg, 255);
+    } else if (kind == 1) {
+        /* Windows 11: white tile + four panes */
+        rrect(x, y, size, size, r, 0xffffff, 255);
+        int g = size * 10 / 100, q = (size - g * 3) / 2;
+        int ox = x + g, oy = y + g;
+        rrect(ox, oy, q, q, size / 40, 0xf25022, 255);
+        rrect(ox + q + g, oy, q, q, size / 40, 0x7a7574, 255);
+        rrect(ox, oy + q + g, q, q, size / 40, 0x00a4ef, 255);
+        rrect(ox + q + g, oy + q + g, q, q, size / 40, 0xffb900, 255);
+    } else if (kind == 2) {
+        /* Linux: dark tile + tux */
+        rrect(x, y, size, size, r, 0x1c2128, 255);
+        int cx = x + size / 2, cy = y + size / 2;
+        unsigned int body = 0xf5f5f5, dark = 0x22262b, beak = 0xf6a623;
+        /* body */
+        fill_ellipse(cx, cy + size / 10, size * 28 / 100, size * 32 / 100, body, 255);
+        /* head */
+        fill_circle(cx, cy - size / 10, size * 20 / 100, dark, 255);
+        /* eyes */
+        fill_circle(cx - size / 14, cy - size / 9, size / 40, 0xffffff, 255);
+        fill_circle(cx + size / 14, cy - size / 9, size / 40, 0xffffff, 255);
+        fill_circle(cx - size / 14, cy - size / 9, size / 80, 0x111111, 255);
+        fill_circle(cx + size / 14, cy - size / 9, size / 80, 0x111111, 255);
+        /* beak */
+        fill_ellipse(cx, cy - size / 18, size / 14, size / 22, beak, 255);
+        /* feet */
+        fill_ellipse(cx - size / 8, cy + size * 38 / 100, size / 12, size / 30, beak, 255);
+        fill_ellipse(cx + size / 8, cy + size * 38 / 100, size / 12, size / 30, beak, 255);
+    } else {
+        /* iOS: blue gradient tile + white apple */
+        for (int j = 0; j < size; j++) {
+            int in = (int)(rr_inset(j, size, r) + 0.999);
+            double t = (double)j / size;
+            unsigned char cr = (unsigned char)(0x3a + (0x6a - 0x3a) * t);
+            unsigned char cg = (unsigned char)(0x9d + (0xb0 - 0x9d) * t);
+            unsigned char cb = 0xf5;
+            unsigned int cc = ((unsigned int)cr << 16) | ((unsigned int)cg << 8) | cb;
+            fill_rect_alpha(x + in, y + j, size - in * 2, 1, cc, 255);
+        }
+        int cx = x + size / 2, cy = y + size / 2 + size / 20;
+        unsigned int wh = 0xffffff;
+        fill_circle(cx - size / 14, cy, size * 17 / 100, wh, 255);
+        fill_circle(cx + size / 14, cy, size * 17 / 100, wh, 255);
+        fill_ellipse(cx, cy + size / 6, size * 16 / 100, size * 12 / 100, wh, 255);
+        /* leaf */
+        fill_ellipse(cx + size / 8, cy - size * 22 / 100, size / 16, size / 30, wh, 255);
+        thick_line(cx, cy - size * 18 / 100, cx, cy - size * 22 / 100, size / 28, wh, 255);
+    }
+}
+
+/* Placeholder tile: rounded pale-blue square with the entry initial */
+static void draw_letter_tile(const char *name, int x, int y, int size) {
+    rrect(x, y, size, size, size * 22 / 100, 0xe8f1fe, 255);
+    rrect_stroke(x, y, size, size, size * 22 / 100, 0xd6e4f7, 1, 255);
+    const unsigned char *p = (const unsigned char *)name;
+    const unsigned char *end = p + strlen(name);
+    unsigned int cp = '?';
+    if (utf8_decode(&p, end, &cp) < 0) cp = '?';
+    int px = size * 46 / 100;
+    if (cp < 128) {
+        char l[4] = {(char)cp, 0, 0, 0};
+        if (l[0] >= 'a' && l[0] <= 'z') l[0] -= 32;
+        ui_text_centered(x + size / 2, y + (size - px) / 2, l, G_ACCENT, px);
+    } else {
+        ui_draw_fallback(x + (size - px) / 2, y + (size - px) / 2, cp, G_ACCENT, px);
+    }
+}
+
+/* Draw the icon tile for a menu entry */
+static void draw_entry_icon(boot_entry_t *e, int x, int y, int size, int selected) {
+    int r = size * 13 / 100;
+    if (e->type == ITEM_DEMO) {
+        int kind = 0;
+        if (!strncmp(e->icon, "demo:", 5)) kind = atoi(e->icon + 5);
+        draw_demo_icon(kind, x, y, size);
+    } else if (e->icon[0]) {
+        if (!e->icon_buf) {
+            int iw = 0, ih = 0;
+            e->icon_buf = load_icon_scaled(e->icon, &iw, &ih);
+            e->icon_w = iw; e->icon_h = ih;
+            if (!e->icon_buf) bm_log("[BootMenu] icon load failed: %s\n", e->icon);
+        }
+        if (e->icon_buf) blit_rrect(e->icon_buf, e->icon_w, e->icon_h, x, y, size, r);
+        else {
+            draw_letter_tile(e->name, x, y, size);
+        }
+    } else {
+        draw_letter_tile(e->name, x, y, size);
+    }
+    if (selected) rrect_stroke(x, y, size, size, r, T_hi, 2, 255);
+}
+
 static void draw_background(void) {
+    if (ui_style == STYLE_GLASS) {
+        if (bg_buf) {
+            draw_gradient_bg();
+            /* light scrim keeps the dark text readable over any photo */
+            fill_rect_alpha(0, 0, fb_width, fb_height, 0xf6f8fd, 172);
+        } else {
+            draw_glass_bg();
+        }
+        return;
+    }
     draw_gradient_bg();
     if (bg_buf) {
         /* draw_gradient_bg blitted the image; add a translucent dark scrim */
@@ -1096,6 +1852,7 @@ static unsigned char *load_image_scaled(const char *path, int dw, int dh) {
 static void load_theme(const char *path) {
     FILE *f = fopen(path, "r");
     if (!f) { bm_log("[BootMenu] No theme file: %s\n", path); return; }
+    int user_style = 0;
     char line[640];
     while (fgets(line, sizeof(line), f)) {
         int len = strlen(line);
@@ -1113,7 +1870,25 @@ static void load_theme(const char *path) {
         strncpy(kl, key, sizeof(kl) - 1); kl[sizeof(kl) - 1] = '\0';
         bm_lower(kl);
         val = bm_trim(val);
-        if (!strcmp(kl, "desktop-image") || !strcmp(kl, "background") ||
+        if (!strcmp(kl, "style") || !strcmp(kl, "layout") || !strcmp(kl, "ui-style")) {
+            char vl[32]; strncpy(vl, val, sizeof(vl)-1); vl[sizeof(vl)-1]='\0';
+            bm_lower(vl);
+            ui_style = (!strcmp(vl, "classic") || !strcmp(vl, "grub") || !strcmp(vl, "dark"))
+                       ? STYLE_CLASSIC : STYLE_GLASS;
+            user_style = 1;
+        } else if (!strcmp(kl, "card-alpha") || !strcmp(kl, "panel-alpha")) {
+            int a = atoi(val); if (a < 40) a = 40; if (a > 255) a = 255;
+            T_card_alpha = a;
+        } else if (!strcmp(kl, "shadow-alpha")) {
+            int a = atoi(val); if (a < 0) a = 0; if (a > 120) a = 120;
+            T_shadow_alpha = a;
+        } else if (!strcmp(kl, "accent-soft") || !strcmp(kl, "accent-light")) {
+            T_accent_soft = parse_hex_color(val);
+        } else if (!strcmp(kl, "shadow-color")) {
+            T_shadow = parse_hex_color(val);
+        } else if (!strcmp(kl, "button-color") || !strcmp(kl, "launch-color")) {
+            T_hi = parse_hex_color(val);
+        } else if (!strcmp(kl, "desktop-image") || !strcmp(kl, "background") ||
             !strcmp(kl, "background-image") || !strcmp(kl, "bg-image") ||
             !strcmp(kl, "image")) {
             char imgp[MAX_PATH_LEN];
@@ -1142,7 +1917,13 @@ static void load_theme(const char *path) {
         }
     }
     fclose(f);
-    bm_log("[BootMenu] Theme loaded: %s\n", path);
+    if (!user_style) {
+        /* Legacy theme files (dark colors, no style key) keep the classic look */
+        int r = (T_bg_top >> 16) & 0xFF, g = (T_bg_top >> 8) & 0xFF, b = T_bg_top & 0xFF;
+        if (r + g + b < 0x1a0) ui_style = STYLE_CLASSIC;
+    }
+    bm_log("[BootMenu] Theme loaded: %s (style=%s)\n", path,
+           ui_style == STYLE_GLASS ? "glass" : "classic");
 }
 
 /* ============ Battery ============ */
@@ -1159,10 +1940,11 @@ static void read_battery(void) {
     battery_pct = read_int_file("/sys/class/power_supply/battery/capacity");
     FILE *s = fopen("/sys/class/power_supply/battery/status", "r");
     battery_charging = 0;
+    battery_src = 0;
     if (s) {
         char st[40] = "";
         if (fgets(st, sizeof(st), s)) {
-            if (strstr(st, "Charg") || strstr(st, "Full")) battery_charging = 1;
+            if (strstr(st, "Charg") || strstr(st, "Full")) { battery_charging = 1; battery_src = 1; }
         }
         fclose(s);
     }
@@ -1179,14 +1961,71 @@ static void read_battery(void) {
                     snprintf(sp, sizeof(sp), "/sys/class/power_supply/%s/status", e->d_name);
                     FILE *sf = fopen(sp, "r");
                     if (sf) { char stt[40] = ""; if (fgets(stt, sizeof(stt), sf) &&
-                              (strstr(stt, "Charg") || strstr(stt, "Full"))) battery_charging = 1; fclose(sf); }
+                              (strstr(stt, "Charg") || strstr(stt, "Full"))) { battery_charging = 1; battery_src = 1; } fclose(sf); }
                     break;
                 }
             }
             closedir(d);
         }
     }
-    bm_log("[BootMenu] Battery: %d%% charging=%d\n", battery_pct, battery_charging);
+    /* current_now is NOT usable: on raphael it is positive while DISCHARGING,
+       which is why the badge lit up with no cable attached. */
+    /* A cable that reports online plus a status that is not "Discharging"
+       is the reliable Android signal for "charger present". */
+    if (!battery_charging) {
+        int usb_on = 0;
+        const char *on[] = { "usb/online", "pc_port/online", "wireless/online",
+                             "ac/online", "dc/online" };
+        for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+            char pp[160];
+            snprintf(pp, sizeof(pp), "/sys/class/power_supply/%s", on[i]);
+            if (read_int_file(pp) > 0) { usb_on = 1; break; }
+        }
+        if (usb_on) {
+            int discharging = 0;
+            FILE *sf = fopen("/sys/class/power_supply/battery/status", "r");
+            if (sf) {
+                char stt[40] = "";
+                if (fgets(stt, sizeof(stt), sf) && strstr(stt, "Discharg")) discharging = 1;
+                fclose(sf);
+            }
+            if (!discharging) { battery_charging = 1; battery_src = 2; }
+        }
+    }
+    /* charge_type: Fast/Slow mean the charger is actually feeding us */
+    if (!battery_charging) {
+        FILE *ct = fopen("/sys/class/power_supply/battery/charge_type", "r");
+        if (ct) {
+            char t[40] = "";
+            if (fgets(t, sizeof(t), ct) &&
+                (strstr(t, "Fast") || strstr(t, "Slow") || strstr(t, "Boost"))) {
+                battery_charging = 1; battery_src = 4;
+            }
+            fclose(ct);
+        }
+    }
+    if (!battery_charging) {
+        /* last resort: any supply that claims Charging/Full */
+        DIR *d2 = opendir("/sys/class/power_supply");
+        if (d2) {
+            struct dirent *e2;
+            while ((e2 = readdir(d2))) {
+                char sp[320];
+                snprintf(sp, sizeof(sp), "/sys/class/power_supply/%s/status", e2->d_name);
+                FILE *sf2 = fopen(sp, "r");
+                if (sf2) {
+                    char stt[40] = "";
+                    if (fgets(stt, sizeof(stt), sf2) &&
+                        (strstr(stt, "Charg") || strstr(stt, "Full"))) { battery_charging = 1; battery_src = 1; }
+                    fclose(sf2);
+                }
+                if (battery_charging) break;
+            }
+            closedir(d2);
+        }
+    }
+    battery_raw_charging = battery_charging;
+    bm_log("[BootMenu] Battery: %d%% charging=%d src=%d\n", battery_pct, battery_charging, battery_src);
 }
 
 /* Draw battery gauge + label, right-aligned ending at x_right */
@@ -1229,35 +2068,87 @@ static int parse_config(const char *path) {
         if (*first == '\0' || *first == '#' || *first == ';') continue;
 
         if (strchr(line, '|')) {
-            /* ROM entry: name|boot_img|dtbo_img */
-            char *name = line;
-            char *pipe1 = strchr(line, '|');
-            *pipe1 = '\0';
-            char *boot_img = pipe1 + 1;
-            char *pipe2 = strchr(boot_img, '|');
-            char *dtbo_img = "";
-            if (pipe2) { *pipe2 = '\0'; dtbo_img = pipe2 + 1; }
-            name = bm_trim(name); boot_img = bm_trim(boot_img); dtbo_img = bm_trim(dtbo_img);
+            /* ROM entry: name|boot.img|dtbo.img[|icon][|key=value;key=value]
+             * v1.0: optional 4th field = icon image, 5th field = per-entry
+             * overrides such as boot=recovery;dtbo=dtbo;reboot=system */
+            char *parts[6]; int np = 0;
+            char *cur = line;
+            while (np < 6) {
+                parts[np++] = cur;
+                char *bar = strchr(cur, '|');
+                if (!bar) break;
+                *bar = '\0';
+                cur = bar + 1;
+            }
+            char *name = bm_trim(parts[0]);
+            char *boot_img = np > 1 ? bm_trim(parts[1]) : (char *)"";
+            char *dtbo_img = np > 2 ? bm_trim(parts[2]) : (char *)"";
+            char *icon = np > 3 ? bm_trim(parts[3]) : (char *)"";
+            char *opts = np > 4 ? bm_trim(parts[4]) : (char *)"";
+            if (icon[0] && !strncmp(icon, "icon=", 5)) icon = bm_trim(icon + 5);
+            if (!strncmp(icon, "icon:", 5)) icon = bm_trim(icon + 5);
+
             ensure_entry_cap(entry_count + 1);
             boot_entry_t *e = &entries[entry_count];
             memset(e, 0, sizeof(*e));
             strncpy(e->name, name, MAX_NAME_LEN - 1);
             strncpy(e->boot_img, boot_img, MAX_PATH_LEN - 1);
             strncpy(e->dtbo_img, dtbo_img, MAX_PATH_LEN - 1);
-            /* Normalize paths: /setboot/... -> /data/setboot/... */
+            if (icon[0]) strncpy(e->icon, icon, MAX_PATH_LEN - 1);
             normalize_data_path(e->boot_img);
             normalize_data_path(e->dtbo_img);
+            if (e->icon[0]) normalize_data_path(e->icon);
+            /* per-entry overrides */
+            if (opts[0]) {
+                char obuf[256];
+                strncpy(obuf, opts, sizeof(obuf) - 1); obuf[sizeof(obuf) - 1] = '\0';
+                char *tok = strtok(obuf, ";,");
+                while (tok) {
+                    char *eq2 = strchr(tok, '=');
+                    if (!eq2) eq2 = strchr(tok, ':');
+                    if (eq2) {
+                        *eq2 = '\0';
+                        char *k = bm_trim(tok), *v = bm_trim(eq2 + 1);
+                        char kl2[32]; strncpy(kl2, k, sizeof(kl2)-1); kl2[sizeof(kl2)-1]='\0';
+                        bm_lower(kl2);
+                        if (!strcmp(kl2, "boot") || !strcmp(kl2, "boot_dst") || !strcmp(kl2, "boot_target"))
+                            strncpy(e->boot_dst, v, sizeof(e->boot_dst) - 1);
+                        else if (!strcmp(kl2, "dtbo") || !strcmp(kl2, "dtbo_dst") || !strcmp(kl2, "dtbo_target"))
+                            strncpy(e->dtbo_dst, v, sizeof(e->dtbo_dst) - 1);
+                        else if (!strcmp(kl2, "reboot") || !strcmp(kl2, "reboot_to"))
+                            strncpy(e->reboot_to, v, sizeof(e->reboot_to) - 1);
+                        else if (!strcmp(kl2, "icon"))
+                            strncpy(e->icon, v, MAX_PATH_LEN - 1);
+                    }
+                    tok = strtok(NULL, ";,");
+                }
+                if (e->boot_dst[0]) bm_lower(e->boot_dst);
+                if (e->dtbo_dst[0]) bm_lower(e->dtbo_dst);
+                if (e->reboot_to[0]) bm_lower(e->reboot_to);
+            }
             e->type = ITEM_ROM;
             e->valid = 1;
-            printf("[BootMenu] Entry %d: '%s' boot=%s dtbo=%s\n",
-                   rom_count, e->name, e->boot_img, e->dtbo_img);
+            printf("[BootMenu] Entry %d: '%s' boot=%s dtbo=%s icon=%s boot_dst=%s\n",
+                   rom_count, e->name, e->boot_img, e->dtbo_img,
+                   e->icon[0] ? e->icon : "-",
+                   e->boot_dst[0] ? e->boot_dst : cfg_boot_dst);
             entry_count++;
             rom_count++;
         } else {
-            /* Setting: key=value or key:value */
+            /* Setting: key=value or key:value, or a bare keyword such as "test" */
             char *eq = strchr(line, '=');
             if (!eq) eq = strchr(line, ':');
-            if (!eq) continue;
+            if (!eq) {
+                char bl[32]; strncpy(bl, bm_trim(line), sizeof(bl)-1); bl[sizeof(bl)-1]='\0';
+                bm_lower(bl);
+                if (!strcmp(bl, "test") || !strcmp(bl, "text") || !strcmp(bl, "testmode") ||
+                    !strcmp(bl, "test_mode") || !strcmp(bl, "demo")) {
+                    test_mode = 1;
+                    test_mode_reason = 2;
+                    printf("[BootMenu] Config: test mode requested\n");
+                }
+                continue;
+            }
             *eq = '\0';
             char *key = bm_trim(line);
             char *val = bm_trim(eq + 1);
@@ -1276,6 +2167,42 @@ static int parse_config(const char *path) {
                 strncpy(cfg_theme_path, val, MAX_PATH_LEN - 1);
                 normalize_data_path(cfg_theme_path);
                 printf("[BootMenu] Config theme='%s'\n", cfg_theme_path);
+            } else if (!strcmp(kl, "boot_target") || !strcmp(kl, "boot_dst") ||
+                       !strcmp(kl, "boot.img") || !strcmp(kl, "boot-image-target")) {
+                char vl[32]; strncpy(vl, val, sizeof(vl)-1); vl[sizeof(vl)-1]='\0';
+                bm_lower(bm_trim(vl));
+                strncpy(cfg_boot_dst, vl, sizeof(cfg_boot_dst) - 1);
+                printf("[BootMenu] Config boot.img -> %s\n", cfg_boot_dst);
+            } else if (!strcmp(kl, "dtbo_target") || !strcmp(kl, "dtbo_dst") ||
+                       !strcmp(kl, "dtbo.img")) {
+                char vl[32]; strncpy(vl, val, sizeof(vl)-1); vl[sizeof(vl)-1]='\0';
+                bm_lower(bm_trim(vl));
+                strncpy(cfg_dtbo_dst, vl, sizeof(cfg_dtbo_dst) - 1);
+                printf("[BootMenu] Config dtbo.img -> %s\n", cfg_dtbo_dst);
+            } else if (!strcmp(kl, "reboot_to") || !strcmp(kl, "reboot-target") ||
+                       !strcmp(kl, "reboot")) {
+                char vl[32]; strncpy(vl, val, sizeof(vl)-1); vl[sizeof(vl)-1]='\0';
+                bm_lower(bm_trim(vl));
+                strncpy(cfg_reboot_to, vl, sizeof(cfg_reboot_to) - 1);
+                printf("[BootMenu] Config reboot_to=%s\n", cfg_reboot_to);
+            } else if (!strcmp(kl, "charge") || !strcmp(kl, "charger") ||
+                       !strcmp(kl, "force_charge")) {
+                cfg_force_charge = atoi(val) ? 1 : 0;
+                printf("[BootMenu] Config force_charge=%d\n", cfg_force_charge);
+            } else if (!strcmp(kl, "charge_off") || !strcmp(kl, "charge-sleep") ||
+                       !strcmp(kl, "screen_off")) {
+                cfg_charge_off = atoi(val);
+                if (cfg_charge_off < 0) cfg_charge_off = 0;
+                printf("[BootMenu] Config charge_off=%d s\n", cfg_charge_off);
+            } else if (!strcmp(kl, "debug") || !strcmp(kl, "hud")) {
+                cfg_debug = atoi(val) ? 1 : 0;
+                printf("[BootMenu] Config debug=%d\n", cfg_debug);
+            } else if (!strcmp(kl, "test") || !strcmp(kl, "text") || !strcmp(kl, "test_mode") ||
+                       !strcmp(kl, "testmode") || !strcmp(kl, "demo")) {
+                int on = !(!strcmp(val, "0") || !strcmp(val, "off") || !strcmp(val, "false"));
+                test_mode = on;
+                if (on) test_mode_reason = 2;
+                printf("[BootMenu] Config test_mode=%d\n", test_mode);
             }
         }
     }
@@ -1296,10 +2223,10 @@ static void add_action_item(int type, const char *name) {
 /* Append built-in action entries after the ROM list */
 static void append_action_items(void) {
     add_action_item(ITEM_RECOVERY, "Recovery");
-    add_action_item(ITEM_FASTBOOT, "Fastboot / Bootloader");
-    add_action_item(ITEM_EDL, "EDL \xE6\xA8\xA1\xE5\xBC\x8F (9008)");          /* EDL 模式 */
-    add_action_item(ITEM_REBOOT, "Reboot \xE9\x87\x8D\xE5\x90\xAF");            /* Reboot 重启 */
-    add_action_item(ITEM_POWEROFF, "Poweroff \xE5\x85\xB3\xE6\x9C\xBA");        /* Poweroff 关机 */
+    add_action_item(ITEM_FASTBOOT, "Fastboot");
+    add_action_item(ITEM_EDL, "EDL 9008");
+    add_action_item(ITEM_REBOOT, "Reboot 重启");
+    add_action_item(ITEM_POWEROFF, "关机");
 }
 
 /* Resolve default ROM index from cfg_default_name (1-based number or name) */
@@ -1328,6 +2255,33 @@ static int input_count = 0;
 static int touch_x = -1, touch_y = -1;
 static int touch_active = 0;
 
+static int raw_touch_x = -1, raw_touch_y = -1;
+static int touch_abs_max_x = 0, touch_abs_max_y = 0;
+
+/* Some touch drivers report raw sensor coordinates instead of display pixels;
+   remember the ABS maxima and scale whatever comes in. */
+static void probe_touch_range(int fd) {
+    struct input_absinfo ai;
+    int mx = 0, my = 0;
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &ai) == 0 && ai.maximum > 0) mx = ai.maximum;
+    else if (ioctl(fd, EVIOCGABS(ABS_X), &ai) == 0 && ai.maximum > 0) mx = ai.maximum;
+    if (ioctl(fd, EVIOCGABS(ABS_MT_POSITION_Y), &ai) == 0 && ai.maximum > 0) my = ai.maximum;
+    else if (ioctl(fd, EVIOCGABS(ABS_Y), &ai) == 0 && ai.maximum > 0) my = ai.maximum;
+    if (mx > 0) touch_abs_max_x = mx;
+    if (my > 0) touch_abs_max_y = my;
+}
+
+static int map_x(int v) {
+    if (touch_abs_max_x <= 0 || touch_abs_max_x == fb_width) return v;
+    if (v < 0) return 0;
+    return (int)((long long)v * fb_width / touch_abs_max_x);
+}
+static int map_y(int v) {
+    if (touch_abs_max_y <= 0 || touch_abs_max_y == fb_height) return v;
+    if (v < 0) return 0;
+    return (int)((long long)v * fb_height / touch_abs_max_y);
+}
+
 static int open_input_devices(void) {
     DIR *dir = opendir("/dev/input");
     if (!dir) {
@@ -1345,10 +2299,13 @@ static int open_input_devices(void) {
             char name[256] = "unknown";
             ioctl(fd, EVIOCGNAME(sizeof(name)), name);
             printf("[BootMenu] Input: %s -> %s\n", path, name);
+            probe_touch_range(fd);
             input_fds[input_count++] = fd;
         }
     }
     closedir(dir);
+    printf("[BootMenu] Touch range: %d x %d (fb %d x %d)\n",
+           touch_abs_max_x, touch_abs_max_y, fb_width, fb_height);
     return input_count;
 }
 
@@ -1363,6 +2320,49 @@ static void close_input_devices(void) {
 #define INPUT_VOL_DN  2
 #define INPUT_SELECT  3
 #define INPUT_TOUCH   4
+#define INPUT_TOUCH_DOWN 5   /* finger landed, gives instant visual feedback */
+
+static long long power_down_ms = -1;                 /* KEY_POWER held since (ms) */
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static int power_held_ms(void) {
+    return power_down_ms < 0 ? 0 : (int)(now_ms() - power_down_ms);
+}
+static int touch_start_x = -1, touch_start_y = -1;   /* finger down point */
+static int touch_have_sx = 0, touch_have_sy = 0;
+static int touch_swipe = 0, touch_swipe_dy = 0;      /* last gesture result */
+static int gesture_down_x = -1, gesture_down_y = -1; /* where the tap started */
+static int touch_down_reported = 0;
+#define SWIPE_MIN 110  /* vertical travel that really counts as a swipe */
+
+static void touch_state_reset(void) {
+    touch_active = 0;
+    touch_down_reported = 0;
+    touch_x = -1; touch_y = -1;
+    touch_start_x = -1; touch_start_y = -1;
+    touch_have_sx = touch_have_sy = 0;
+}
+
+/* Finish a touch: publish end point + gesture origin, classify swipe. */
+static int touch_finish(int *ox, int *oy) {
+    if (touch_x < 0 || touch_y < 0) { touch_state_reset(); return 0; }
+    *ox = touch_x; *oy = touch_y;
+    if (touch_have_sx && touch_have_sy) {
+        gesture_down_x = touch_start_x;
+        gesture_down_y = touch_start_y;
+        touch_swipe_dy = touch_y - touch_start_y;
+    } else {
+        gesture_down_x = touch_x;
+        gesture_down_y = touch_y;
+        touch_swipe_dy = 0;
+    }
+    touch_swipe = (touch_swipe_dy > SWIPE_MIN || touch_swipe_dy < -SWIPE_MIN);
+    touch_state_reset();
+    return 1;
+}
 
 static int wait_input(int timeout_ms, int *out_touch_x, int *out_touch_y) {
     fd_set rfds;
@@ -1377,55 +2377,78 @@ static int wait_input(int timeout_ms, int *out_touch_x, int *out_touch_y) {
     tv.tv_usec = (timeout_ms % 1000) * 1000;
     int ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
     if (ret <= 0) return INPUT_NONE;
+
+    /* Drain every ready device in one go so touch and keys never starve
+       each other, and keep the first meaningful event as the result. */
+    int result = INPUT_NONE;
     for (int i = 0; i < input_count; i++) {
         if (!FD_ISSET(input_fds[i], &rfds)) continue;
         struct input_event ev;
         while (read(input_fds[i], &ev, sizeof(ev)) == sizeof(ev)) {
+            if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
+                if (ev.value == 1) {
+                    touch_active = 1;
+                    touch_x = -1; touch_y = -1;
+                    touch_have_sx = touch_have_sy = 0;
+                } else if (ev.value == 0 && touch_active) {
+                    if (touch_finish(out_touch_x, out_touch_y))
+                        result = INPUT_TOUCH;
+                }
+                continue;
+            }
             if (ev.type == EV_KEY) {
-                if (ev.value == 1) { /* key down */
+                if (ev.code == KEY_POWER) {
+                    if (ev.value == 1) power_down_ms = now_ms();
+                    else if (ev.value == 0) power_down_ms = -1;
+                }
+                if (ev.value == 1) {
+                    int code = INPUT_NONE;
                     switch (ev.code) {
-                        case KEY_VOLUMEUP: return INPUT_VOL_UP;
-                        case KEY_VOLUMEDOWN: return INPUT_VOL_DN;
-                        case KEY_POWER: return INPUT_SELECT;
-                        case KEY_HOME: return INPUT_SELECT;
-                        /* KEY_BACK intentionally disabled: no back-key action */
-                        case KEY_ENTER: return INPUT_SELECT;
-                        case KEY_MENU: return INPUT_SELECT;
+                        case KEY_VOLUMEUP:   code = INPUT_VOL_UP; break;
+                        case KEY_VOLUMEDOWN: code = INPUT_VOL_DN; break;
+                        case KEY_POWER:
+                        case KEY_HOME:
+                        case KEY_ENTER:
+                        case KEY_MENU:       code = INPUT_SELECT; break;
                     }
+                    if (code != INPUT_NONE && result == INPUT_NONE) result = code;
                 }
             } else if (ev.type == EV_ABS) {
                 if (ev.code == ABS_X || ev.code == ABS_MT_POSITION_X) {
-                    touch_x = ev.value;
+                    raw_touch_x = ev.value;
+                    touch_x = map_x(ev.value);
+                    if (touch_active && !touch_have_sx) {
+                        touch_start_x = touch_x; touch_have_sx = 1;
+                    }
                 } else if (ev.code == ABS_Y || ev.code == ABS_MT_POSITION_Y) {
-                    touch_y = ev.value;
+                    raw_touch_y = ev.value;
+                    touch_y = map_y(ev.value);
+                    if (touch_active && !touch_have_sy) {
+                        touch_start_y = touch_y; touch_have_sy = 1;
+                    }
                 } else if (ev.code == ABS_MT_TRACKING_ID) {
                     if (ev.value >= 0) {
                         touch_active = 1;
-                    } else {
-                        if (touch_active && touch_x >= 0 && touch_y >= 0) {
-                            touch_active = 0;
-                            if (out_touch_x) *out_touch_x = touch_x;
-                            if (out_touch_y) *out_touch_y = touch_y;
-                            touch_x = -1; touch_y = -1;
-                            return INPUT_TOUCH;
-                        }
-                        touch_active = 0;
+                        touch_x = -1; touch_y = -1;
+                        touch_have_sx = touch_have_sy = 0;
+                        touch_down_reported = 0;
+                    } else if (touch_active) {
+                        if (touch_finish(out_touch_x, out_touch_y))
+                            result = INPUT_TOUCH;
                     }
                 }
-            } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
-                /* For single-touch devices, detect touch release via BTN_TOUCH */
             }
-            if (ev.type == EV_KEY && ev.code == BTN_TOUCH) {
-                if (ev.value == 0 && touch_x >= 0 && touch_y >= 0) {
-                    if (out_touch_x) *out_touch_x = touch_x;
-                    if (out_touch_y) *out_touch_y = touch_y;
-                    touch_x = -1; touch_y = -1;
-                    return INPUT_TOUCH;
-                }
+            if (touch_active && touch_have_sx && touch_have_sy && !touch_down_reported) {
+                touch_down_reported = 1;
+                gesture_down_x = touch_start_x;
+                gesture_down_y = touch_start_y;
+                if (out_touch_x) *out_touch_x = touch_start_x;
+                if (out_touch_y) *out_touch_y = touch_start_y;
+                if (result == INPUT_NONE) result = INPUT_TOUCH_DOWN;
             }
         }
     }
-    return INPUT_NONE;
+    return result;
 }
 
 /* ============ Partition flashing ============ */
@@ -1600,6 +2623,11 @@ static void activate_entry(int idx) {
             fb_close(); close_input_devices();
             power_off();
             break;
+        case ITEM_CHARGE:
+            /* Power down; the kernel then boots the charger UI when plugged in */
+            fb_close(); close_input_devices();
+            power_off();
+            break;
         case ITEM_ROM:
         default:
             break; /* handled by caller (flash flow) */
@@ -1744,7 +2772,400 @@ static void menu_panel(int x, int y, int w, int h, unsigned int solid, int alpha
     else        fill_rect(x, y, w, h, solid);
 }
 
+/* ==================== v1.0 glass home screen ==================== */
+
+#define CARD_ROM    0
+#define CARD_ADV    1
+#define CARD_ACTION 2
+#define CARD_BACK   3
+
+typedef struct { int x, y, w, h, item, kind; } gcard_t;
+
+static gcard_t gcards[40];
+static int gcard_count;
+static int g_adv_open;
+static int g_scroll;
+static int g_btn_x, g_btn_y, g_btn_w, g_btn_h;
+static int g_adv_y, g_adv_h;
+static int g_card_h;
+static int g_vis_rows, g_total_rows;
+
+static void render_menu_classic(int cd_remaining);
+
+static int collect_actions(int *out, int cap) {
+    int n = 0;
+    for (int i = 0; i < entry_count && n < cap; i++)
+        if (entries[i].type != ITEM_ROM && entries[i].type != ITEM_DEMO) out[n++] = i;
+    return n;
+}
+
+static void glass_layout(void) {
+    gcard_count = 0;
+    int W = fb_width, H = fb_height;
+    int pad = W * 48 / 1000;
+    int cw = W - pad * 2;
+    int area_top = H * 272 / 1000;
+    int btn_h = H * 70 / 1000;
+    int btn_y = H - H * 186 / 1000;
+    g_btn_x = pad; g_btn_y = btn_y; g_btn_w = cw; g_btn_h = btn_h;
+    g_adv_h = H * 60 / 1000;
+    g_adv_y = btn_y - H * 20 / 1000 - g_adv_h;
+    int adv_y = g_adv_open ? btn_y : g_adv_y;
+    int adv_h = g_adv_open ? btn_h : g_adv_h;
+    int area_bot = adv_y - H * 14 / 1000;
+    if (g_adv_open) area_top = H * 250 / 1000;
+
+    int idxs[36], n = 0;
+    if (g_adv_open) {
+        int act[36];
+        int na = collect_actions(act, 32);
+        for (int i = 0; i < na; i++) idxs[n++] = act[i];
+    } else {
+        for (int i = 0; i < entry_count && n < 36; i++)
+            if (entries[i].type == ITEM_ROM || entries[i].type == ITEM_DEMO) idxs[n++] = i;
+    }
+
+    int gap = H * 12 / 1000;
+    int avail = area_bot - area_top;
+    if (avail < 100) avail = 100;
+    g_total_rows = n;
+    if (n < 1) {
+        g_card_h = H * 100 / 1000;
+        g_vis_rows = 0;
+        g_scroll = 0;
+        gcard_t *adv0 = &gcards[gcard_count++];
+        adv0->x = pad; adv0->y = adv_y; adv0->w = cw; adv0->h = adv_h;
+        adv0->item = -1; adv0->kind = g_adv_open ? CARD_BACK : CARD_ADV;
+        return;
+    }
+
+    int hh = (avail - gap * (n - 1)) / n;
+    int vis = n;
+    if (hh < H * 64 / 1000) {
+        hh = H * 72 / 1000;
+        vis = (avail + gap) / (hh + gap);
+        if (vis < 1) vis = 1;
+        if (vis > n) vis = n;
+    }
+    if (hh > H * 120 / 1000) hh = H * 120 / 1000;
+    g_card_h = hh;
+    g_vis_rows = vis;
+
+    int sel_pos = 0;
+    for (int i = 0; i < n; i++) if (idxs[i] == selected) sel_pos = i;
+    if (vis < n) {
+        if (sel_pos < g_scroll) g_scroll = sel_pos;
+        if (sel_pos >= g_scroll + vis) g_scroll = sel_pos - vis + 1;
+        if (g_scroll > n - vis) g_scroll = n - vis;
+        if (g_scroll < 0) g_scroll = 0;
+    } else g_scroll = 0;
+
+    int block = vis * (hh + gap) - gap;
+    int y0 = area_top + (avail - block) / 2;
+    if (y0 < area_top) y0 = area_top;
+    for (int s = 0; s < vis && g_scroll + s < n; s++) {
+        gcard_t *c = &gcards[gcard_count++];
+        c->x = pad; c->y = y0 + s * (hh + gap); c->w = cw; c->h = hh;
+        c->item = idxs[g_scroll + s]; c->kind = CARD_ROM;
+    }
+    gcard_t *adv = &gcards[gcard_count++];
+    adv->x = pad; adv->y = adv_y; adv->w = cw; adv->h = adv_h;
+    adv->item = -1; adv->kind = g_adv_open ? CARD_BACK : CARD_ADV;
+}
+
+/* Touch hit test for the glass layout: returns item index, or -2 for the
+ * bottom button, -1 for nothing, -3 advanced card, -4 back card */
+static int glass_hit(int tx, int ty) {
+    if (!g_adv_open && ty >= g_btn_y && ty <= g_btn_y + g_btn_h &&
+        tx >= g_btn_x && tx <= g_btn_x + g_btn_w) return -2;
+    for (int i = 0; i < gcard_count; i++) {
+        gcard_t *c = &gcards[i];
+        if (tx >= c->x && tx <= c->x + c->w && ty >= c->y && ty <= c->y + c->h) {
+            if (c->kind == CARD_ROM) return c->item;
+            if (c->kind == CARD_ADV) return -3;
+            if (c->kind == CARD_BACK) return -4;
+        }
+    }
+    return -1;
+}
+
+static void draw_check(int cx, int cy, int s, unsigned int color) {
+    int t = s / 6; if (t < 2) t = 2;
+    thick_line(cx - s / 2, cy - s / 10, cx - s / 8, cy + s / 3, t, color, 255);
+    thick_line(cx - s / 8, cy + s / 3, cx + s / 2, cy - s / 3, t, color, 255);
+}
+
+static void draw_chevron(int cx, int cy, int s, unsigned int color, int dir) {
+    int t = s / 7; if (t < 2) t = 2;
+    if (dir >= 0) {
+        thick_line(cx - s / 2, cy - s / 2, cx + s / 2, cy, t, color, 255);
+        thick_line(cx + s / 2, cy, cx - s / 2, cy + s / 2, t, color, 255);
+    } else {
+        thick_line(cx + s / 2, cy - s / 2, cx - s / 2, cy, t, color, 255);
+        thick_line(cx - s / 2, cy, cx + s / 2, cy + s / 2, t, color, 255);
+    }
+}
+
+static void draw_gear(int cx, int cy, int r, unsigned int color, int alpha) {
+    for (int i = 0; i < 8; i++) {
+        double a = i * 3.14159265358979 / 4.0;
+        int bx = cx + (int)(cos(a) * (r * 72 / 100));
+        int by = cy + (int)(sin(a) * (r * 72 / 100));
+        int sz = r / 3; if (sz < 3) sz = 3;
+        rrect(bx - sz / 2, by - sz / 2, sz, sz, sz / 4, color, alpha);
+    }
+    draw_arc(cx, cy, r * 66 / 100, r / 7, 0, 360, color, alpha);
+    draw_arc(cx, cy, r * 34 / 100, r / 9, 0, 360, color, alpha);
+}
+
+static void draw_power_glyph(int cx, int cy, int r, unsigned int color) {
+    draw_arc(cx, cy, r * 70 / 100, r / 10, -60, 240, color, 255);
+    thick_line(cx, cy - r, cx, cy - r / 3, r / 5, color, 255);
+}
+
+static void glass_battery(int right, int y) {
+    int w = fb_width * 62 / 1000, h = w * 45 / 100;
+    int x = right - w - 10;
+    int pctv = battery_pct; if (pctv < 0) pctv = 0; if (pctv > 100) pctv = 100;
+    if (battery_pct >= 0) {
+        char pb[12];
+        if (battery_charging) snprintf(pb, sizeof(pb), "%d%%+", pctv);
+        else                  snprintf(pb, sizeof(pb), "%d%%", pctv);
+        int fpx = h * 96 / 100;
+        int tw = ui_text_w(pb, fpx);
+        ui_text(x - tw - h * 26 / 100, y + (h - fpx) / 2, pb,
+                pctv <= 20 ? 0xe85c4b : G_TEXT_DIM, fpx);
+    }
+    rrect_stroke(x, y, w, h, h / 3, G_TEXT_DIM, 2, 220);
+    fill_rect(x + w + 4, y + h / 3, 6, h / 3, G_TEXT_DIM);
+    int pct = battery_pct;
+    if (pct < 0) pct = 0; if (pct > 100) pct = 100;
+    int iw = (w - 8) * pct / 100;
+    if (iw > 0)
+        rrect(x + 4, y + 4, iw, h - 8, (h - 8) / 3,
+              pct <= 20 ? 0xe85c4b : (battery_charging ? G_OK : T_hi), 255);
+    if (battery_charging) {
+        /* "+" badge inside the cell so plugged-in state is unmistakable */
+        int gx = x + w / 2, gy = y + h / 2;
+        int arm = h * 26 / 100, th = h * 9 / 100;
+        if (th < 3) th = 3;
+        fill_rect(gx - arm, gy - th / 2, arm * 2, th, 0xffffff);
+        fill_rect(gx - th / 2, gy - arm, th, arm * 2, 0xffffff);
+    }
+}
+
+static void rrect_blur(int x, int y, int w, int h, int r, int white_a);
+
+static void glass_card(gcard_t *c) {
+    int r = c->h * 20 / 100;
+    int sel = (c->kind == CARD_ROM && c->item == selected);
+    if (c->kind == CARD_ADV || c->kind == CARD_BACK) sel = 0;
+    if (sel) rrect(c->x - 3, c->y - 3, c->w + 6, c->h + 6, r + 3, T_hi, 255);
+    rrect_blur(c->x, c->y, c->w, c->h, r, sel ? 238 : 198);
+    if (!sel) rrect_stroke(c->x, c->y, c->w, c->h, r, G_CARD_BORDER, 1, 200);
+
+    int isz = c->h * 44 / 100;
+    int ix = c->x + c->h * 15 / 100;
+    int iy = c->y + (c->h - isz) / 2;
+
+    if (c->kind == CARD_ROM &&
+        (entries[c->item].type == ITEM_ROM || entries[c->item].type == ITEM_DEMO)) {
+        boot_entry_t *e = &entries[c->item];
+        draw_entry_icon(e, ix, iy, isz, 0);
+        int px = c->h * 21 / 100;
+        if (px < 36) px = 36; if (px > 48) px = 48;
+        int tx = ix + isz + c->h * 7 / 100;
+        ui_text_fit(tx, c->y + (c->h - px) / 2, e->name, G_TEXT, px,
+                    c->x + c->w - tx - c->h * 26 / 100);
+        if (sel) {
+            int ccx = c->x + c->w - c->h * 30 / 100;
+            draw_check(ccx, c->y + c->h / 2, c->h * 22 / 100, T_hi);
+        }
+    } else if (c->kind == CARD_ADV || c->kind == CARD_BACK) {
+        int gs = c->h * 24 / 100;
+        if (c->kind == CARD_ADV) {
+#if EXIT_ON_ADV
+            draw_power_glyph(c->x + c->h * 30 / 100, c->y + c->h / 2, gs, G_TEXT_DIM);
+#else
+            draw_gear(c->x + c->h * 30 / 100, c->y + c->h / 2, gs, G_TEXT_DIM, 255);
+#endif
+        } else {
+            draw_chevron(c->x + c->h * 30 / 100, c->y + c->h / 2, gs * 2 / 3, G_TEXT_DIM, -1);
+        }
+        int px = c->h * 26 / 100; if (px < 32) px = 32;
+        int tx = c->x + c->h * 62 / 100;
+        ui_text(tx, c->y + (c->h - px) / 2,
+                c->kind == CARD_ADV ? (EXIT_ON_ADV ? "退出菜单" : "高级选项") : "返回",
+                G_TEXT, px);
+        /* the back card already has a leading chevron; a trailing one is noise */
+    } else {
+        /* CARD_ACTION: power actions get a letter tile */
+        boot_entry_t *e = &entries[c->item];
+        rrect(ix, iy, isz, isz, isz * 15 / 100,
+              e->type == ITEM_POWEROFF || e->type == ITEM_CHARGE ? 0xeef2fa : T_accent_soft, 255);
+        char letter[4] = {0};
+        switch (e->type) {
+        case ITEM_RECOVERY: letter[0] = 'R'; break;
+        case ITEM_FASTBOOT: letter[0] = 'F'; break;
+        case ITEM_EDL:      letter[0] = 'E'; break;
+        case ITEM_REBOOT:   letter[0] = 'B'; break;
+        case ITEM_POWEROFF: letter[0] = 'P'; break;
+        case ITEM_CHARGE:   letter[0] = 'C'; break;
+        default:            letter[0] = '?'; break;
+        }
+        int lpx = isz * 44 / 100;
+        ui_text_centered(ix + isz / 2, iy + (isz - lpx) / 2, letter, T_hi, lpx);
+        int px = c->h * 22 / 100; if (px < 32) px = 32; if (px > 56) px = 56;
+        int tx = ix + isz + c->h * 7 / 100;
+        ui_text_fit(tx, c->y + (c->h - px) / 2, e->name, G_TEXT, px,
+                    c->x + c->w - tx - c->h * 26 / 100);
+    }
+}
+
+/* ---- dirty-region refresh: repaint only the cards whose state changed ---- */
+static int card_index_for_sel(int sel) {
+    for (int i = 0; i < gcard_count; i++)
+        if (gcards[i].kind == CARD_ROM && gcards[i].item == sel) return i;
+    return -1;
+}
+
+static void blit_bg_rect(int x, int y, int w, int h) {
+    if (!glass_bg || !canvas) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > fb_width) w = fb_width - x;
+    if (y + h > fb_height) h = fb_height - y;
+    if (w <= 0 || h <= 0) return;
+    int swap = !display_is_drm;
+    for (int jj = 0; jj < h; jj++) {
+        const unsigned char *src = glass_bg + ((size_t)(y + jj) * fb_width + x) * 3;
+        unsigned char *dst = fb_mem + (size_t)(y + jj) * fb_line_length + (size_t)x * 4;
+        if (swap) {
+            for (int ii = 0; ii < w; ii++) {
+                dst[ii*4] = src[ii*3+2]; dst[ii*4+1] = src[ii*3+1];
+                dst[ii*4+2] = src[ii*3]; dst[ii*4+3] = 0xFF;
+            }
+        } else {
+            for (int ii = 0; ii < w; ii++) {
+                dst[ii*4] = src[ii*3]; dst[ii*4+1] = src[ii*3+1];
+                dst[ii*4+2] = src[ii*3+2]; dst[ii*4+3] = 0xFF;
+            }
+        }
+    }
+}
+
+static void patch_card(int idx) {
+    if (idx < 0 || idx >= gcard_count) return;
+    gcard_t *c = &gcards[idx];
+    int pad = 8;
+    blit_bg_rect(c->x - pad, c->y - pad, c->w + pad * 2, c->h + pad * 2);
+    glass_card(c);
+}
+
+/* Repaint only the two cards that changed selection. Returns 0 when that
+   is not safe (no canvas, bg image in use, card scrolled off screen) so the
+   caller can fall back to a full render. */
+static int patch_selection(int old_sel, int new_sel) {
+    if (!canvas || ui_style != STYLE_GLASS || bg_buf) return 0;
+    int a = card_index_for_sel(old_sel);
+    int b = card_index_for_sel(new_sel);
+    if (b < 0) return 0;
+    if (a >= 0 && a != b) patch_card(a);
+    if (a != b) patch_card(b);
+    drm_flush();
+    return 1;
+}
+
+
+static void render_glass(int cd) {
+    draw_background();
+    glass_layout();
+    int W = fb_width, H = fb_height;
+    int cap_px = W * 25 / 1000; if (cap_px < 18) cap_px = 18;
+    int cap_y = H * 118 / 1000;
+    int title_px = W * 76 / 1000;
+    int sub_px = W * 24 / 1000;
+
+    ui_text_spaced(W / 2, cap_y, g_adv_open ? "POWER OPTIONS" : "TRIPLE BOOT",
+                   G_TEXT_DIM, cap_px, cap_px / 3);
+    ui_text_centered(W / 2, cap_y + cap_px + H * 12 / 1000,
+                     g_adv_open ? "高级选项" : "选择启动系统", G_TEXT, title_px);
+
+    char sub[256];
+    if (test_mode) {
+        if (test_mode_reason == 1) snprintf(sub, sizeof(sub), "演示模式 | 未找到配置文件");
+        else                       snprintf(sub, sizeof(sub), "测试模式 | 点按不刷写");
+    } else if (g_adv_open) {
+        snprintf(sub, sizeof(sub), "电源动作 | 点按执行");
+    } else {
+        snprintf(sub, sizeof(sub), "%d 个系统 | 音量键或滑动切换", rom_count);
+    }
+    ui_text_centered(W / 2, cap_y + cap_px + H * 12 / 1000 + title_px + H * 18 / 1000,
+                     sub, G_TEXT_DIM, sub_px);
+
+    glass_battery(W - W * 48 / 1000, H * 55 / 1000);
+
+    for (int i = 0; i < gcard_count; i++) glass_card(&gcards[i]);
+
+    /* scroll hints */
+    if (g_scroll > 0 && !g_adv_open)
+        draw_chevron(W / 2, gcards[0].y - H * 12 / 1000, 26, T_hi, -1);
+    if (!g_adv_open && g_total_rows > 0 && g_vis_rows > 0 &&
+        g_scroll + g_vis_rows < g_total_rows && gcards[g_vis_rows - 1].kind == CARD_ROM)
+        draw_chevron(W / 2, gcards[g_vis_rows - 1].y + g_card_h + H * 5 / 1000, 26, T_hi, 1);
+
+    /* launch button (hidden while the advanced panel is open) */
+    int bh = g_btn_h, by = g_btn_y;
+    if (!g_adv_open) rrect(g_btn_x, by, g_btn_w, bh, bh / 2, T_hi, 255);
+    char lbl[192];
+    if (g_adv_open) snprintf(lbl, sizeof(lbl), "返回");
+    else if (selected >= 0 && selected < entry_count && entries[selected].valid)
+        snprintf(lbl, sizeof(lbl), "启动 %s", entries[selected].name);
+    else snprintf(lbl, sizeof(lbl), "启动");
+    int bpx = bh * 30 / 100; if (bpx < 34) bpx = 34; if (bpx > 52) bpx = 52;
+    while (bpx > 30 && ui_text_w(lbl, bpx) > g_btn_w - W * 12 / 100) bpx -= 2;
+    if (!g_adv_open) ui_text_centered(W / 2, by + (bh - bpx) / 2, lbl, 0xffffff, bpx);
+
+    if (cd >= 0 && cfg_timeout > 0 && !g_adv_open) {
+        double frac = (double)cd / cfg_timeout;
+        if (frac < 0) frac = 0; if (frac > 1) frac = 1;
+        int fw = (int)(g_btn_w * frac);
+        if (fw > 0) rrect(g_btn_x, by, fw, bh, bh / 2, 0xffffff, 60);
+    }
+
+    /* footer */
+    int fy = by + bh + H * 24 / 1000;
+    if (cd >= 0 && default_item_idx >= 0 && default_item_idx < entry_count && !g_adv_open) {
+        char cds[192];
+        snprintf(cds, sizeof(cds), "默认 %d 秒后启动 %s", cd, entries[default_item_idx].name);
+        ui_text_centered(W / 2, fy, cds, T_hi, W * 27 / 1000);
+        fy += W * 32 / 1000;
+    }
+    ui_text_centered(W / 2, fy,
+                     g_adv_open ? "点按执行 | 滑动返回"
+                                : (test_mode ? "测试模式 | 点按不刷写" : "触屏或按键操作"),
+                     G_TEXT_DIM, W * 26 / 1000);
+    char foot[96];
+    snprintf(foot, sizeof(foot), "BootMenu v%s | by半杯苏打", BOOTMENU_VERSION);
+    ui_text_centered(W / 2, fy + H * 40 / 1000, foot, G_TEXT_DIM, W * 23 / 1000);
+        if (cfg_debug) {
+        char dbg[200];
+        snprintf(dbg, sizeof(dbg), "T %d,%d hit %d sel %d bat %d chg %d src %d max %dx%d",
+                 touch_x, touch_y, glass_hit(touch_x, touch_y), selected,
+                 battery_pct, battery_charging, battery_src,
+                 touch_abs_max_x, touch_abs_max_y);
+        fill_rect_alpha(0, 0, fb_width, 56, 0x101218, 210);
+        ui_text(16, 14, dbg, 0x39d0ff, 26);
+    }
+drm_flush();
+}
+
 static void render_menu(int cd_remaining) {
+    if (ui_style == STYLE_GLASS) render_glass(cd_remaining);
+    else render_menu_classic(cd_remaining);
+}
+
+static void render_menu_classic(int cd_remaining) {
     draw_background();
     /* Title */
     char title[64];
@@ -1790,7 +3211,7 @@ static void render_menu(int cd_remaining) {
         int idx = menu_rows[r].item;
         int y = menu_rows[r].y;
         int is_sel = (idx == selected);
-        int is_action = entries[idx].type != ITEM_ROM;
+        int is_action = (entries[idx].type != ITEM_ROM && entries[idx].type != ITEM_DEMO);
         unsigned int bg_col = is_sel ? T_hi : (is_action ? COLOR_ACTION : T_panel);
         unsigned int txt_col = is_sel ? T_hi_text : T_text;
         unsigned int border_col = is_sel ? T_hi_text : (is_action ? T_accent : T_border);
@@ -1839,8 +3260,180 @@ static void render_menu(int cd_remaining) {
     drm_flush();
 }
 
+/* ==================== v1.0 charge screen / boot animation ==================== */
+
+/* Resolve a partition name ("boot", "recovery", ...) to its device node */
+static const char *part_dev_path(const char *dst) {
+    static char dev[192];
+    if (!dst || !dst[0]) dst = "recovery";
+    if (!strncmp(dst, "/dev/", 5)) { snprintf(dev, sizeof(dev), "%s", dst); }
+    else snprintf(dev, sizeof(dev), "/dev/block/bootdevice/by-name/%s", dst);
+    return dev;
+}
+
+static void reboot_to_target(const char *t) {
+    if (!t || !t[0]) t = "system";
+    bm_log("[BootMenu] reboot target: %s\n", t);
+    if (!strcmp(t, "recovery"))                            reboot_recovery();
+    else if (!strcmp(t, "fastboot") || !strcmp(t, "bootloader")) reboot_fastboot();
+    else if (!strcmp(t, "edl") || !strcmp(t, "9008"))      reboot_edl();
+    else if (!strcmp(t, "poweroff") || !strcmp(t, "off"))  power_off();
+    else                                                    reboot_system();
+    hang_forever();
+}
+
+static void add_demo_entry(const char *name, int kind) {
+    ensure_entry_cap(entry_count + 1);
+    boot_entry_t *e = &entries[entry_count];
+    memset(e, 0, sizeof(*e));
+    strncpy(e->name, name, MAX_NAME_LEN - 1);
+    snprintf(e->icon, MAX_PATH_LEN - 1, "demo:%d", kind);
+    e->type = ITEM_DEMO;
+    e->valid = 1;
+    entry_count++;
+}
+
+static void setup_demo_entries(void) {
+    entry_count = 0;
+    rom_count = 0;
+    add_demo_entry("Android", 0);
+    add_demo_entry("Windows", 1);
+    add_demo_entry("Linux", 2);
+    add_demo_entry("iOS", 3);
+    rom_count = 4;
+}
+
+/* Off-mode charging screen ("关机充电") */
+static void render_charge_screen(void) {
+    /* Official-style off-mode charging: pure black, outlined battery, big % */
+    int W = fb_width, H = fb_height;
+    fill_rect(0, 0, W, H, 0x000000);
+
+    int pct = battery_pct < 0 ? 0 : battery_pct;
+    if (pct > 100) pct = 100;
+
+    int bw = W * 54 / 100, bh = bw * 44 / 100;
+    int cx = W / 2, cy = H * 42 / 100;
+    int bx = cx - bw / 2, by = cy - bh / 2;
+    int r = bh * 15 / 100;
+
+    /* battery shell */
+    rrect_stroke(bx, by, bw, bh, r, 0x5a5f66, 6, 255);
+    /* nub */
+    rrect(bx + bw + 3, cy - bh * 13 / 100, W * 2 / 100, bh * 26 / 100, W * 1 / 100, 0x54585e, 255);
+
+    /* fill bar, horizontal like the stock charger screen */
+    int pad = bh * 6 / 100;
+    int inx = bx + pad, iny = by + pad;
+    int inw = bw - pad * 2, inh = bh - pad * 2;
+    /* empty track so an unfilled cell still reads as a battery */
+    rrect(inx, iny, inw, inh, r - pad, 0x1b1f26, 255);
+    int fillw = inw * pct / 100;
+    unsigned int fg = pct <= 15 ? 0xff453a : 0x32d74b;
+    if (fillw > 0) rrect(inx, iny, fillw, inh, r - pad, fg, 255);
+    if (pct <= 15) {
+        /* keep a faint track so an almost empty cell still reads as a battery */
+        rrect_stroke(bx, by, bw, bh, r, 0xff453a, 2, 60);
+    }
+
+    /* lightning bolt in the middle -- drawn only while power is actually
+       flowing, so unplugging makes it disappear */
+    if (charge_page_charging) {
+        int sc = bh * 46 / 100;
+        unsigned int boltc = (fillw > 0 && pct > 15) ? 0xffffff : fg;
+        thick_line(cx + sc / 7, cy - sc / 2, cx - sc / 5, cy + sc / 14, sc / 6, boltc, 255);
+        thick_line(cx - sc / 5, cy + sc / 14, cx + sc / 9, cy + sc / 14, sc / 6, boltc, 255);
+        thick_line(cx + sc / 9, cy + sc / 14, cx - sc / 7, cy + sc / 2, sc / 6, boltc, 255);
+    }
+
+    /* percentage (big face) */
+    char pbuf[16];
+    snprintf(pbuf, sizeof(pbuf), "%d%%", pct);
+    int ppx = W * 96 / 1000;
+    ui_text_big_centered(cx, by + bh + H * 44 / 1000, pbuf, 0xffffff, ppx);
+
+    /* state line */
+    ui_text_centered(cx, by + bh + H * 44 / 1000 + ppx + H * 22 / 1000,
+                     charge_page_charging ? "正在充电" : "请连接电源",
+                     0xd3d7dc, W * 30 / 1000);
+
+    ui_text_centered(cx, H * 84 / 100, "长按电源键 3 秒进入启动菜单", 0x8b9098, W * 25 / 1000);
+    char foot[96];
+    snprintf(foot, sizeof(foot), "BootMenu v%s | by半杯苏打", BOOTMENU_VERSION);
+    ui_text_centered(cx, H * 89 / 100, foot, 0x6a6f77, W * 23 / 1000);
+    drm_flush();
+}
+
+/* Boot animation played right after a system is chosen */
+static void play_boot_anim(boot_entry_t *e) {
+    draw_background();
+    int W = fb_width, H = fb_height, cx = W / 2;
+    int isz = W * 24 / 100;
+    int cy = H * 34 / 100;
+    if (e) draw_entry_icon(e, cx - isz / 2, cy - isz / 2, isz, 0);
+    else {
+        rrect(cx - isz / 2, cy - isz / 2, isz, isz, isz * 15 / 100, T_accent_soft, 255);
+    }
+    glow_circle(cx, cy, isz * 9 / 10, T_hi, 18);
+    int ty = cy + isz / 2 + H * 10 / 100;
+    ui_text_centered(cx, ty, "正在加载", G_TEXT, W * 32 / 1000);
+    if (e) {
+        int nw = ui_text_w(e->name, W * 26 / 1000);
+        int nx = (nw > W * 60 / 100) ? (cx - W * 30 / 100) : (cx - nw / 2);
+        ui_text_fit(nx, ty + W * 36 / 1000 + H * 7 / 1000, e->name, G_TEXT_DIM, W * 26 / 1000, W * 60 / 100);
+    }
+    ui_text_spaced(cx, H * 82 / 100, "BOOT MENU V1.0", G_TEXT_DIM, W * 22 / 1000, W * 8 / 1000);
+
+    int rx = cx, ry = ty + W * 36 / 1000 + H * 7 / 1000 + W * 34 / 1000 + H * 34 / 1000;
+    int rr = W * 48 / 1000;
+
+#ifdef HOST_TEST
+    draw_arc(rx, ry, rr, rr / 8, 30, 170, T_hi, 255);
+    draw_arc(rx, ry, rr, rr / 8, 210, 350, T_hi, 90);
+    drm_flush();
+#else
+    unsigned char *snap = malloc(fb_size);
+    if (snap) memcpy(snap, fb_mem, fb_size);
+    for (int f = 0; f < 20; f++) {
+        if (snap) memcpy(fb_mem, snap, fb_size);
+        int a0 = f * 24;
+        draw_arc(rx, ry, rr, rr / 8, a0, a0 + 140, T_hi, 255);
+        draw_arc(rx, ry, rr, rr / 8, a0 + 180, a0 + 320, T_hi, 90);
+        drm_flush();
+        usleep(38000);
+    }
+    if (snap) free(snap);
+#endif
+}
+
 static void render_flash_screen(const char *name, const char *status, int progress) {
     draw_background();
+    if (ui_style == STYLE_GLASS) {
+        int W = fb_width, H = fb_height, cx = W / 2;
+        ui_text_spaced(cx, H * 152 / 1000, "WRITING IMAGE", G_TEXT_DIM, W * 25 / 1000, W * 8 / 1000);
+        ui_text_centered(cx, H * 200 / 1000, name, G_TEXT, W * 58 / 1000);
+        int cw = W * 78 / 100, chh = H * 12 / 100;
+        int bx = (W - cw) / 2, by = H * 42 / 100;
+        int r = chh * 12 / 100;
+        rrect_shadow(bx, by, cw, chh, r, 10, T_shadow_alpha);
+        rrect(bx, by, cw, chh, r, 0xffffff, T_card_alpha);
+        rrect_stroke(bx, by, cw, chh, r, G_CARD_BORDER, 1, 200);
+        int barw = cw - W * 10 / 100, barh = H * 2 / 100;
+        int px0 = bx + (cw - barw) / 2, py0 = by + chh * 58 / 100;
+        rrect(px0, py0, barw, barh, barh / 2, G_ACCENT_SOFT, 255);
+        if (progress > 0)
+            rrect(px0, py0, barw * progress / 100, barh, barh / 2, T_hi, 255);
+        char pct[24];
+        snprintf(pct, sizeof(pct), "%d%%", progress);
+        int pp = W * 52 / 1000;
+        ui_text(bx + (cw - ui_text_w(pct, pp)) / 2, by + chh * 20 / 100, pct, T_hi, pp);
+        if (status) ui_text_centered(cx, by + chh + W * 62 / 1000, status, G_TEXT_DIM, W * 28 / 1000);
+        char foot[96];
+        snprintf(foot, sizeof(foot), "BootMenu v%s | by半杯苏打", BOOTMENU_VERSION);
+        ui_text_centered(cx, H * 88 / 100, foot, G_TEXT_DIM, W * 23 / 1000);
+        drm_flush();
+        return;
+    }
     draw_text_centered(fb_width / 2, fb_height / 2 - 80, "Flashing Boot Image", T_title);
     draw_text_centered(fb_width / 2, fb_height / 2 - 50, name, T_text);
     /* Progress bar */
@@ -1873,58 +3466,229 @@ static void render_error_screen(const char *msg) {
 
 /* ============ Main ============ */
 #ifndef HOST_TEST
+static void power_off(void);
+
+/* charger cable state lives with the battery globals (see charge_cable) */
+static int charger_cable_present(void) {
+    const char *on[] = { "usb/online", "pc_port/online", "ac/online",
+                         "dc/online", "wireless/online" };
+    for (unsigned i = 0; i < sizeof(on) / sizeof(on[0]); i++) {
+        char pp[160];
+        snprintf(pp, sizeof(pp), "/sys/class/power_supply/%s", on[i]);
+        if (read_int_file(pp) > 0) return 1;
+    }
+    return 0;
+}
+
+/* DPMS on/off for the connector.  DRM_MODE_DPMS_ON = 0, _OFF = 3. */
+static void screen_set_power(int on) {
+    if (!display_is_drm || drm_fd < 0 || !drm_dpms_prop) return;
+    struct drm_mode_obj_set_property sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.obj_id = drm_connector_id;
+    sp.obj_type = DRM_MODE_OBJECT_CONNECTOR;
+    sp.prop_id = drm_dpms_prop;
+    sp.value = on ? 0 : 3;
+    ioctl(drm_fd, DRM_IOCTL_MODE_OBJ_SETPROPERTY, &sp);
+}
+
+static void charge_loop(void) {
+    int last_pct = -2, last_chg = -1, drawn = 0;
+    int screen_on = 1;
+    int unplug_announced = 0;
+    long long idle_at = now_ms();
+    long long unplug_at = -1;
+    while (1) {
+        read_battery();
+        int cable = charger_cable_present();
+        /* charge icon follows the cable; keep the boot-time assumption only
+           until the first real reading, so it does not blink at startup */
+        if (cable) {
+            unplug_at = -1;
+            charge_page_charging = 1;
+            unplug_announced = 0;
+        }
+        else {
+            charge_page_charging = 0;
+            if (unplug_at < 0) unplug_at = now_ms();
+        }
+
+        /* unplugged: light the panel up once so the user actually sees the
+           bolt vanish and "请连接电源", even if the page had dimmed */
+        if (!cable && !unplug_announced) {
+            unplug_announced = 1;
+            idle_at = now_ms();
+            if (!screen_on) { screen_on = 1; screen_set_power(1); }
+            drawn = 0;
+        }
+
+        if (screen_on && (!drawn || battery_pct != last_pct ||
+                          charge_page_charging != last_chg)) {
+            render_charge_screen();
+            last_pct = battery_pct; last_chg = charge_page_charging; drawn = 1;
+        }
+
+        int tx = -1, ty = -1;
+        int in = wait_input(150, &tx, &ty);
+        if (in != INPUT_NONE) {
+            if (!screen_on) {
+                screen_on = 1;
+                screen_set_power(1);
+                drawn = 0;
+            }
+            idle_at = now_ms();
+        }
+
+        /* v1.0: only a 3 second power-key hold opens the boot menu */
+        if (power_held_ms() >= 3000) {
+            power_down_ms = -1;
+            if (!screen_on) screen_set_power(1);
+            return;
+        }
+
+        /* cable gone for 10 s: power off, like the stock charger */
+        if (!cable && unplug_at > 0 && now_ms() - unplug_at >= 10000) {
+            bm_log("[BootMenu] charge page: unplugged for 10s, powering off\n");
+            screen_set_power(1);
+            power_off();
+        }
+
+        if (screen_on && cfg_charge_off > 0 &&
+            now_ms() - idle_at >= (long long)cfg_charge_off * 1000) {
+            screen_set_power(0);
+            screen_on = 0;
+            bm_log("[BootMenu] charge page: panel off after %d s idle\n", cfg_charge_off);
+        }
+    }
+}
+
+
+static int move_selection(int dir) {
+    int ri[64], n = 0;
+    if (g_adv_open) {
+        n = collect_actions(ri, 64);
+    } else {
+        for (int i = 0; i < entry_count && n < 64; i++)
+            if (entries[i].type == ITEM_ROM || entries[i].type == ITEM_DEMO) ri[n++] = i;
+    }
+    if (n < 1) return selected;
+    int pos = 0;
+    for (int i = 0; i < n; i++) if (ri[i] == selected) pos = i;
+    return ri[(pos + dir + n) % n];
+}
+
 int main(int argc, char **argv) {
     set_selinux_permissive();
+#ifdef FIRST_STAGE_CHARGER
+    /* We are /first_stage.sh inside the Android boot ramdisk.  Normal boots
+       must fall through untouched, otherwise the phone will not boot. */
+    first_stage_mounts();
+    {
+        char cb0[1024] = {0};
+        FILE *cf0 = fopen("/proc/cmdline", "r");
+        if (cf0) { if (!fgets(cb0, sizeof(cb0), cf0)) cb0[0] = 0; fclose(cf0); }
+        int chg0 = strstr(cb0, "androidboot.mode=charger") ||
+                   strstr(cb0, "androidboot.mode=poweroff_charging") ||
+                   strstr(cb0, "androidboot.mode=charge") ||
+                   strstr(cb0, "bootreason=charger") ||
+                   strstr(cb0, "poweroff_charging") ||
+                   strstr(cb0, "qcom,charger");
+        if (!chg0) return 0;   /* not charging: hand control back to init */
+    }
+#endif
     bm_log("[BootMenu] Starting BootMenu v%s\n", BOOTMENU_VERSION);
     bm_log("[BootMenu] Device: Redmi K20 Pro (raphael)\n");
-    /* Wait a moment for devices to settle */
     usleep(500000);
-    /* Load extended font if available */
     load_ext_font(FONT_PATH);
     bm_log("[BootMenu] Extended font: %d glyphs loaded\n", ext_glyph_count);
-    /* Initialize framebuffer */
+
+    /* Off-mode charging detection: keep this before fb_init so it is logged
+     * even when the display never comes up. */
+    {
+        char cb[1024] = {0};
+        FILE *cf = fopen("/proc/cmdline", "r");
+        if (cf) {
+            if (!fgets(cb, sizeof(cb), cf)) cb[0] = 0;
+            fclose(cf);
+        }
+        bm_log("[BootMenu] cmdline: %.900s\n", cb);
+        if (strstr(cb, "androidboot.mode=charger") ||
+            strstr(cb, "androidboot.mode=poweroff_charging") ||
+            strstr(cb, "androidboot.mode=charge") ||
+            strstr(cb, "bootreason=charger") ||
+            strstr(cb, "poweroff_charging") ||
+            strstr(cb, "qcom,charger"))
+            charger_boot = 1;
+    }
+    if (charger_boot) bm_log("[BootMenu] Off-mode charging detected\n");
+
     if (fb_init() < 0) {
         bm_log("[BootMenu] FATAL: No framebuffer, exiting to recovery\n");
         return 0;
     }
-    /* Open input devices */
     open_input_devices();
     bm_log("[BootMenu] %d input devices opened\n", input_count);
 
-    /* Parse ROM config (optional), then always append power/boot actions */
-    parse_config(CONFIG_PATH);
+    ensure_data_mounted();
+    /* Config is optional: no file (or a trailing "test") means test mode */
+    int cfg_rc = parse_config(CONFIG_PATH);
+    if (cfg_rc < 0) {
+        test_mode = 1;
+        test_mode_reason = 1;
+        bm_log("[BootMenu] No config found, entering test/demo mode\n");
+    }
+    if (test_mode) setup_demo_entries();
     append_action_items();
     resolve_default();
-    bm_log("[BootMenu] %d ROM(s), %d total items, default idx=%d timeout=%d\n",
-           rom_count, entry_count, default_item_idx, cfg_timeout);
+    bm_log("[BootMenu] %d ROM(s), %d total items, test=%d, default idx=%d timeout=%d\n",
+           rom_count, entry_count, test_mode, default_item_idx, cfg_timeout);
+    bm_log("[BootMenu] boot.img -> %s, dtbo.img -> %s, reboot -> %s\n",
+           cfg_boot_dst, cfg_dtbo_dst, cfg_reboot_to);
 
-    /* Load GRUB-style theme: explicit path from config, else auto-detect */
-    if (cfg_theme_path[0]) {
-        load_theme(cfg_theme_path);
-    } else {
+    if (cfg_theme_path[0]) load_theme(cfg_theme_path);
+    else {
         FILE *tf = fopen(THEME_AUTO_PATH, "r");
         if (tf) { fclose(tf); load_theme(THEME_AUTO_PATH); }
     }
 
     read_battery();
+
+    if (cfg_force_charge) {
+        charger_boot = 1;
+        bm_log("[BootMenu] force charge screen requested by config\n");
+    }
+#ifdef FORCE_CHARGE_PAGE
+    /* this binary is installed as /system/bin/charger: the system only execs it
+       in off-mode charging, so always land on the charge page */
+    charger_boot = 1;
+#endif
+    if (charger_boot) charge_loop();
+
     calc_menu_layout();
     selected = (default_item_idx >= 0) ? default_item_idx : 0;
+    if (rom_count < 1 && !test_mode) selected = 0;
     clamp_scroll();
 
-    /* Countdown auto-boot state */
-    int cd_active = (cfg_timeout > 0 && default_item_idx >= 0);
+    int cd_active = (cfg_timeout > 0 && default_item_idx >= 0 && !test_mode);
     int cd_ms = cfg_timeout * 1000;
     int cd_left = cfg_timeout;
     int last_shown = cd_left;
     render_menu(cd_active ? cd_left : -1);
 
-    /* Main menu loop */
     while (1) {
+    menu_again:
         int tx = -1, ty = -1;
-        int inp = wait_input(cd_active ? 100 : 200, &tx, &ty);
+        int inp = wait_input(cd_active ? 200 : 400, &tx, &ty);
         if (inp == INPUT_NONE) {
+            static int idle_ticks = 0;
+            if (++idle_ticks >= 8) {   /* ~3s: refresh battery, repaint on change */
+                idle_ticks = 0;
+                int p0 = battery_pct, c0 = battery_charging;
+                read_battery();
+                if (battery_pct != p0 || battery_charging != c0) render_menu(-1);
+            }
             if (cd_active) {
-                cd_ms -= 100;
+                cd_ms -= 200;
                 int now = (cd_ms + 99) / 1000;
                 if (now < 0) now = 0;
                 if (now != last_shown) {
@@ -1933,7 +3697,7 @@ int main(int argc, char **argv) {
                     render_menu(cd_left);
                 }
                 if (cd_ms <= 0) {
-                    bm_log("[BootMenu] Countdown elapsed, booting default '%s'\n",
+                    bm_log("[BootMenu] Countdown elapsed, booting '%s'\n",
                            entries[default_item_idx].name);
                     selected = default_item_idx;
                     goto do_flash;
@@ -1941,60 +3705,150 @@ int main(int argc, char **argv) {
             }
             continue;
         }
-        /* Any manual input cancels the countdown */
         int was_active = cd_active;
         cd_active = 0;
         switch (inp) {
-            case INPUT_VOL_UP:
-                selected = (selected - 1 + entry_count) % entry_count;
-                clamp_scroll();
+        case INPUT_VOL_UP:
+        case INPUT_VOL_DN: {
+            int dir = (inp == INPUT_VOL_UP) ? -1 : 1;
+            int old_sel = selected;
+            if (ui_style == STYLE_GLASS) selected = move_selection(dir);
+            else selected = (selected + (dir > 0 ? 1 : -1) + entry_count) % entry_count;
+            clamp_scroll();
+            if (!patch_selection(old_sel, selected)) render_menu(-1);
+            break;
+        }
+        case INPUT_SELECT:
+            if (test_mode) {   /* demo mode never launches anything */
+                bm_log("[BootMenu] Test mode: launch blocked\n");
                 render_menu(-1);
-                break;
-            case INPUT_VOL_DN:
-                selected = (selected + 1) % entry_count;
-                clamp_scroll();
-                render_menu(-1);
-                break;
-            case INPUT_SELECT:
-                goto activate;
-            case INPUT_TOUCH: {
-                int touch_idx = item_at_xy(tx, ty);
-                if (touch_idx >= 0) {
-                    selected = touch_idx;
-                    goto activate;
-                }
-                if (was_active) render_menu(-1);
                 break;
             }
-            default:
-                if (was_active) render_menu(-1);
+            if (g_adv_open && ui_style == STYLE_GLASS) { g_adv_open = 0; render_menu(-1); break; }
+            goto activate;
+        case INPUT_TOUCH_DOWN: {
+            if (ui_style == STYLE_GLASS) {
+                int hit = glass_hit(tx, ty);
+                if (cfg_debug || (hit >= 0 && hit < entry_count && hit != selected)) {
+                    int old_sel = selected;
+                    if (hit >= 0 && hit < entry_count) selected = hit;
+                    if (!patch_selection(old_sel, selected)) render_menu(-1);
+                }
+            }
+            break;
+        }
+        case INPUT_TOUCH: {
+            if (ui_style == STYLE_GLASS) {
+                if (touch_swipe) {
+                    int old_sel = selected;
+                    selected = move_selection(touch_swipe_dy < 0 ? 1 : -1);
+                    if (!patch_selection(old_sel, selected)) render_menu(-1);
+                    break;
+                }
+                int hx = (gesture_down_x >= 0) ? gesture_down_x : tx;
+                int hy = (gesture_down_y >= 0) ? gesture_down_y : ty;
+                int hit = glass_hit(hx, hy);
+                /* Sheet navigation must work even in test mode, otherwise the
+                   bottom card looks dead ("advanced options does nothing"). */
+                if (hit == -3) {
+#if EXIT_ON_ADV
+                    bm_log("[BootMenu] Exit row tapped, leaving the menu\n");
+                    fb_close();
+                    close_input_devices();
+                    return 0;
+#else
+                    g_adv_open = 1;
+                    int act[32], na = collect_actions(act, 32);
+                    selected = na ? act[0] : selected;
+                    render_menu(-1);
+                    break;
+#endif
+                }
+                if (hit == -4 || (hit == -2 && g_adv_open)) {
+                    g_adv_open = 0;
+                    selected = default_item_idx >= 0 ? default_item_idx : 0;
+                    render_menu(-1);
+                    break;
+                }
+                if (hit == -2) {   /* launch button */
+                    if (test_mode) {
+                        bm_log("[BootMenu] Test mode: launch blocked\n");
+                        render_menu(-1);
+                        break;
+                    }
+                    goto activate;
+                }
+                if (hit >= 0) {
+                    selected = hit;
+                    if (test_mode) {
+                        bm_log("[BootMenu] Test mode: tap hit=%d, launch blocked\n", hit);
+                        render_menu(-1);
+                        break;
+                    }
+                    goto activate;
+                }
                 break;
+            }
+            int touch_idx = item_at_xy(tx, ty);
+            if (touch_idx >= 0) {
+                selected = touch_idx;
+                if (test_mode) { render_menu(-1); break; }
+                goto activate;
+            }
+            if (was_active) render_menu(-1);
+            break;
+        }
+        default:
+            if (was_active) render_menu(-1);
+            break;
         }
     }
 
 activate:
     if (entries[selected].type == ITEM_RECOVERY) {
-        /* Exit the menu: the wrapper then execs the real OrangeFox recovery */
         bm_log("[BootMenu] Recovery selected, exiting to OrangeFox recovery\n");
+        if (access("/system/bin/recovery", X_OK) != 0) {
+            render_error_screen("找不到 /system/bin/recovery，无法进入 Recovery");
+            int w0 = 0;
+            while (w0 < 8000) {
+                int tx0, ty0;
+                if (wait_input(500, &tx0, &ty0) == INPUT_TOUCH) break;
+                w0 += 500;
+            }
+            render_menu(-1);
+            goto menu_again;
+        }
+        /* Transition frame instead of dropping straight to black while
+           recovery re-initialises the display. */
+        render_flash_screen("Recovery", "正在进入 Recovery", 100);
+        sleep(1);
         fb_close();
         close_input_devices();
+        usleep(500000);     /* let the kernel release DRM master first */
         return 0;
     }
     if (entries[selected].type != ITEM_ROM) {
-        activate_entry(selected);   /* reboots / powers off, does not return */
+        activate_entry(selected);
         hang_forever();
     }
 
-do_flash:
-    ;
+do_flash: {
     boot_entry_t *ent = &entries[selected];
-    bm_log("[BootMenu] Selected: '%s'\n", ent->name);
-    bm_log("[BootMenu] boot.img: %s\n", ent->boot_img);
-    bm_log("[BootMenu] dtbo.img: %s\n", ent->dtbo_img);
-    /* Flash boot.img to recovery partition */
-    render_flash_screen(ent->name, "Writing boot.img to recovery...", 0);
-    if (flash_file_to_device(ent->boot_img, RECOVERY_DEV, "boot->recovery") < 0) {
-        render_error_screen("Failed to flash boot.img to recovery partition");
+    const char *bdst = ent->boot_dst[0] ? ent->boot_dst : cfg_boot_dst;
+    const char *ddst = ent->dtbo_dst[0] ? ent->dtbo_dst : cfg_dtbo_dst;
+    const char *rt   = ent->reboot_to[0] ? ent->reboot_to : cfg_reboot_to;
+    char bdev[160], ddev[160], status[256];
+    snprintf(bdev, sizeof(bdev), "%s", part_dev_path(bdst));
+    snprintf(ddev, sizeof(ddev), "%s", part_dev_path(ddst));
+    bm_log("[BootMenu] Selected: '%s' boot=%s -> %s, dtbo=%s -> %s, reboot=%s\n",
+           ent->name, ent->boot_img, bdev, ent->dtbo_img, ddev, rt);
+
+    play_boot_anim(ent);
+
+    snprintf(status, sizeof(status), "正在写入 boot.img 到 %s", bdst);
+    render_flash_screen(ent->name, status, 0);
+    if (flash_file_to_device(ent->boot_img, bdev, "boot.img") < 0) {
+        render_error_screen("写入 boot.img 失败，请检查镜像路径");
         int waited = 0;
         while (waited < 8000) {
             int tx, ty;
@@ -2006,11 +3860,11 @@ do_flash:
         close_input_devices();
         return 0;
     }
-    /* Flash dtbo.img to dtbo partition */
-    render_flash_screen(ent->name, "Writing dtbo.img to dtbo...", 50);
-    if (ent->dtbo_img[0] != '\0') {
-        if (flash_file_to_device(ent->dtbo_img, DTBO_DEV, "dtbo->dtbo") < 0) {
-            render_error_screen("Failed to flash dtbo.img to dtbo partition");
+    if (ent->dtbo_img[0]) {
+        snprintf(status, sizeof(status), "正在写入 dtbo.img 到 %s", ddst);
+        render_flash_screen(ent->name, status, 50);
+        if (flash_file_to_device(ent->dtbo_img, ddev, "dtbo.img") < 0) {
+            render_error_screen("写入 dtbo.img 失败，请检查镜像");
             int waited = 0;
             while (waited < 8000) {
                 int tx, ty;
@@ -2023,13 +3877,14 @@ do_flash:
             return 0;
         }
     }
-    /* Done - reboot to recovery to boot chosen system */
-    render_flash_screen(ent->name, "Done! Rebooting to recovery...", 100);
+    snprintf(status, sizeof(status), "写入完成，正在重启到 %s", rt);
+    render_flash_screen(ent->name, status, 100);
+    sleep(1);
     fb_close();
     close_input_devices();
-    do_reboot();
-    /* Should not reach here */
+    reboot_to_target(rt);
     return 0;
+}
 }
 #else
 /* ================= HOST UI PREVIEW (not on device) ================= */
@@ -2045,34 +3900,77 @@ static void write_ppm(const char *path) {
     fclose(f);
 }
 
+static char shot_dir[512];
+
+static void shot(const char *name) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/%s.ppm", shot_dir[0] ? shot_dir : ".", name);
+    write_ppm(path);
+}
+
 int main(int argc, char **argv) {
-    /* args: config.txt [theme.conf] [selected_idx] out_menu.ppm out_countdown.ppm */
+    /* args: config.txt [theme.conf] [selected_idx] [out_dir] */
     fb_width = 1080; fb_height = 2340; fb_bpp = 32;
     fb_line_length = fb_width * 4; fb_size = fb_line_length * fb_height;
     fb_mem = calloc(1, fb_size);
+    canvas = fb_mem;          /* host preview: canvas == frame so dirty
+                                 region refresh can be exercised */
     display_is_drm = 1; drm_fd = -1;
+    if (argc > 4) snprintf(shot_dir, sizeof(shot_dir), "%s", argv[4]);
     load_ext_font("/nonexistent/font.hex");
-    if (argc > 1) parse_config(argv[1]);
+
+    int rc = (argc > 1) ? parse_config(argv[1]) : -1;
+    if (rc < 0) { test_mode = 1; test_mode_reason = 1; }
+    if (test_mode) setup_demo_entries();
     append_action_items();
     resolve_default();
     if (argc > 2 && argv[2][0]) load_theme(argv[2]);
-    battery_pct = 85; battery_charging = 0;
-    calc_menu_layout();
+    battery_pct = 72; battery_charging = 0;
+
     selected = 0;
     if (argc > 3 && argv[3][0]) {
-        int s = atoi(argv[3]);
-        if (s >= 0 && s < entry_count) selected = s;
+        int s2 = atoi(argv[3]);
+        if (s2 >= 0 && s2 < entry_count) selected = s2;
     }
-    clamp_scroll();
+    calc_menu_layout();
+
     render_menu(-1);
-    if (argc > 4) write_ppm(argv[4]);
-    /* countdown frame at 7s */
+    shot("home");
+    /* dirty-region test: move selection 0 -> 2 using only two card patches */
+    if (getenv("BM_PATCH")) {
+        int old_sel = selected;
+        selected = 2;
+        if (patch_selection(old_sel, selected)) shot("patch");
+        else printf("PATCH_FALLBACK\n");
+        selected = old_sel;
+        render_menu(-1);
+    }
     battery_pct = 23; battery_charging = 1;
     render_menu(7);
-    if (argc > 5) write_ppm(argv[5]);
-    printf("HOST_PREVIEW ok: rom=%d total=%d default=%d timeout=%d bg=%d scroll_top=%d max_vis=%d\n",
-           rom_count, entry_count, default_item_idx, cfg_timeout, bg_buf != NULL,
-           scroll_top, menu_max_visible);
+    shot("home_countdown");
+
+    {
+        g_adv_open = 1;
+        int act[32], na = collect_actions(act, 32);
+        selected = na ? act[0] : selected;
+        render_menu(-1);
+        shot("advanced");
+        g_adv_open = 0;
+    }
+
+    selected = (rom_count > 0) ? (rom_count > 1 ? 1 : 0) : 0;
+    play_boot_anim(&entries[selected]);
+    shot("anim");
+
+    render_flash_screen(entries[selected].name, "正在写入 boot.img 到 recovery", 45);
+    shot("flash");
+
+    battery_pct = 64; battery_charging = 1;
+    render_charge_screen();
+    shot("charge");
+
+    printf("HOST_PREVIEW ok: rom=%d total=%d default=%d timeout=%d style=%d test=%d\n",
+           rom_count, entry_count, default_item_idx, cfg_timeout, ui_style, test_mode);
     return 0;
 }
 #endif

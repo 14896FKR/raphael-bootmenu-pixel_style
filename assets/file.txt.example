@@ -1,46 +1,85 @@
-# BootMenu v0.8 配置文件
+# BootMenu v1.0 配置文件
 # 位置: /data/setboot/file.txt
 #
+# 配置文件是「可选」的：如果 BootMenu 找不到这个文件，会自动进入
+# 【测试模式】——显示 Android / Windows / Linux / iOS 四张演示卡片，
+# 只能滑动切换，点按无效，绝不会刷写任何分区（第一次安装时可用它验机）。
+# 也可以在本文件最后单独写一行  test （写 text 也认）强制进入测试模式。
+#
+# 【如何调出菜单】BootMenu（含橙狐）常驻在 recovery 分区：
+#   平时正常开机直接进入当前系统；想切换系统时重启到 recovery
+#   （关机后按 电源+音量上，或在系统里执行 adb reboot recovery）即可看到菜单。
+#
 # ===== 一、系统启动项 =====
-# 格式: 启动名称|boot.img路径|dtbo.img路径
-# 路径相对于 /data（即 /setboot/xxx 等价于 /data/setboot/xxx）
-# 以 # 或 ; 开头的行为注释。
-# 系统数量没有上限（一屏显示不下会自动滚动，音量键翻动）。
-# 选中后: boot.img 刷入 recovery 分区, dtbo.img 刷入 dtbo 分区, 再重启进入该系统。
-# BootMenu 常驻 boot 分区，切换系统不会覆盖它。
-MIUI 14 Stable|/setboot/miui14/boot.img|/setboot/miui14/dtbo.img
-LineageOS 21|/setboot/los21/boot.img|/setboot/los21/dtbo.img
+# 格式: 启动名称|boot.img路径|dtbo.img路径|图标图片|参数
+#   · 第 3、4、5 段都可省略；路径相对于 /data
+#     （/setboot/xxx 等价于 /data/setboot/xxx）
+#   · 第 4 段是卡片图标，PNG/JPG 都行，建议 256x256 正方形
+#     也可以写成 icon=/setboot/icons/hyperos.png
+#   · 第 5 段是该系统单独的分区参数，分号分隔：
+#     boot=recovery;dtbo=dtbo;reboot=recovery
+#     （不写就用全局 boot_target / dtbo_target / reboot_to）
+#   · 以 # 或 ; 开头的行为注释，系统数量没有上限，超出会自动滚动
+#   · 没写图标的系统，卡片上显示系统名首字的字母块
+HyperOS 2.0|/setboot/hyperos/boot.img|/setboot/hyperos/dtbo.img|/setboot/icons/hyperos.png|boot=recovery;reboot=recovery
+Windows 11 ARM|/setboot/win11/boot.img||/setboot/icons/win11.png|boot=boot;reboot=system
+Ubuntu 24.04|/setboot/ubuntu/boot.img|/setboot/ubuntu/dtbo.img|/setboot/icons/ubuntu.png
+iOS 16|/setboot/ios/boot.img||/setboot/icons/ios.png
 
 # ===== 二、全局设置（key=value，也可用 key: value）=====
-# 倒计时秒数：倒计时结束自动启动默认项；任意按键/触摸可取消。
-# 设为 0 关闭倒计时（默认关闭）。
+# 倒计时秒数：到点自动启动默认项；任意按键 / 触摸 / 滑动可取消。0 = 关闭。
 timeout=10
 
-# 默认启动项：可写系统名称，或序号（从 1 开始）。
-# 倒计时到点后启动该项；该项在菜单中带“默认”标记。
-default=LineageOS 21
+# 默认启动项：可写系统名称，或序号（从 1 开始）。倒计时到点启动它。
+default=HyperOS 2.0
 # default=1
 
-# GRUB 风格主题文件（可选）。不指定时会自动尝试 /data/setboot/theme.conf
+# ---- 分区目标（v1.0 新增）----
+# boot.img 刷到哪个分区。BootMenu 本体常驻 recovery 分区，所以默认写 boot：
+#   刷完后正常重启，boot 分区里的目标系统就会起来，菜单本身不受影响。
+#   也可以写 recovery —— 那样会覆盖掉 BootMenu 自己，除非你另有引导方式，慎用。
+boot_target=boot
+# dtbo.img 目标分区，一般就是 dtbo
+dtbo_target=dtbo
+# 刷完之后重启到哪里：system（默认，启动刚刷的系统）/ recovery / fastboot / edl / poweroff
+reboot_to=system
+# 也可以直接写设备节点，例如 boot_target=/dev/block/bootdevice/by-name/boot
+
+# GRUB 风格主题文件（可选）。不指定时自动尝试 /data/setboot/theme.conf
+# v1.0 默认是浅色毛玻璃风格；旧版深色主题文件会被自动识别为经典风格
 # theme=/setboot/theme.conf
+
+# ===== 三、测试模式 =====
+# charge=1  强制一开机就进充电界面（只用来看充电页渲染是否正常，测完删掉）
+# charge=1
+
+# 下面这行打开后，无论上面配了多少系统，都只显示 4 张演示卡片，
+# 只能滑动、点按无效，不会刷写。删掉或写 test=0 即可关闭。
+# test
+# text          （等价写法）
+# test=1
+
+# ===== 四、内置动作项（在「高级选项」面板里，无需配置）=====
+#   Recovery      退出菜单，直接进入橙狐 OrangeFox Recovery（不重启）
+#   Fastboot      重启到 fastboot
+#   EDL 9008      重启到高通紧急下载 EDL（有变砖 / 需深刷风险）
+#   Reboot 重启   普通重启（回到 boot 分区的当前系统）
+#   关机          关机
+#   关机充电      关机；插上数据线后进入充电界面（显示电量，点按可进菜单）
 #
-# ===== 三、内置动作项（无需配置，自动出现在“引导 / 电源”分区）=====
-#   Recovery              退出菜单，直接进入橙狐 OrangeFox Recovery（不重启）
-#   Fastboot / Bootloader 重启到 fastboot
-#   EDL 模式 (9008)        重启到高通紧急下载 EDL（有变砖/需深刷风险）
-#   Reboot 重启            普通重启
-#   Poweroff 关机          关机
+# ===== 五、按键与触摸 =====
+#   音量+ / 音量- : 取消倒计时，上下选择（列表过长时滚动）
+#   向上/向下滑动 : 切换选中项（v1.0 主操作）
+#   点按卡片      : 选中并进入（测试模式下点按无效）
+#   电源键        : 确认 / 取消倒计时
+#   返回键        : 已取消，按了无任何作用
 #
-# ===== 四、按键操作 =====
-#   音量+ / 音量- : 取消倒计时，并上下选择（列表过长时滚动）
-#   电源键 / 触摸 : 确认选择
-#   返回键        : 已取消，按了无任何作用（要进 Recovery 请选上面的 Recovery 动作项）
-#
-# ===== 五、目录结构 =====
+# ===== 六、目录结构 =====
 # /data/setboot/
-#   file.txt        本配置
-#   font.hex        可选: Unifont .hex 字体（补充更多非 ASCII 字形）
-#   theme.conf      可选: 主题（颜色 + 背景图）
+#   file.txt        本配置（可选）
+#   font.hex        可选: Unifont .hex 字体（classic 主题补充字形）
+#   theme.conf      可选: 主题（style: glass / classic + 颜色 + 背景图）
 #   bg.png          可选: 主题背景图（PNG/JPG/BMP）
-#   miui14/boot.img  miui14/dtbo.img
-#   los21/boot.img   los21/dtbo.img
+#   icons/          可选: 各系统卡片图标
+#   hyperos/boot.img, hyperos/dtbo.img
+#   win11/boot.img ...

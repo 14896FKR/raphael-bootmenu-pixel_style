@@ -44,6 +44,23 @@ echo "data mounted: $?" >> $LOG
 
 mkdir -p /data/setboot 2>/dev/null
 
+# Charger boot: the dedicated `charger` service owns the screen.  If this
+# recovery service also ran, two processes would fight over the DRM master and
+# the menu would flash then go black -- so bow out here.
+if grep -q "androidboot.mode=charger" /proc/cmdline 2>/dev/null || \
+   grep -q "poweroff_charging" /proc/cmdline 2>/dev/null; then
+    echo "charger boot: recovery service yields to charger page" >> $LOG
+    exit 0
+fi
+
+# One-shot guard: if init restarts this service after recovery exits, do not
+# show the menu again (otherwise the screen looks frozen / clicks do nothing).
+if [ -e /tmp/.bootmenu_ran ]; then
+    echo "already ran once, going straight to recovery" >> $LOG
+    exec /system/bin/recovery
+fi
+touch /tmp/.bootmenu_ran 2>/dev/null
+
 # Run bootmenu
 echo "Starting bootmenu..." >> $LOG
 /sbin/bootmenu >> $LOG 2>&1

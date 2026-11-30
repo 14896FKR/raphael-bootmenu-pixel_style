@@ -1,22 +1,43 @@
-# BootMenu v0.7 主题文件（GRUB 风格，key:value 或 key=value）
+# BootMenu v1.0 主题文件（key:value 或 key=value 均可）
 # 用法: 在 file.txt 里写  theme=/setboot/theme.conf
 #       或直接放到 /data/setboot/theme.conf 自动加载
 # 颜色统一用 #RRGGBB 十六进制；背景图支持 PNG / JPG / BMP。
+#
+# v1.0 有两套界面风格：
+#   glass   = 浅色毛玻璃卡片（默认，参考 iOS 风格：淡青→白→淡紫渐变 + 白色大圆角卡片）
+#   classic = v0.x 的深色列表（旧主题文件没写 style 时自动识别为 classic）
+style: glass
 
+# ===== 毛玻璃风格专用 =====
+# 背景渐变（无背景图时生效）
+bg-top:    "#eeeffc"
+bg-bottom: "#e3eaf9"
+# 卡片不透明度 40-255（越小越透）
+card-alpha: 196
+# 卡片投影强度 0-120
+shadow-alpha: 42
+# 卡片投影颜色 / 强调色 / 强调浅色（选中描边、进度条、按钮）
+shadow-color:   "#aebdd0"
+accent-color:   "#2f8fe8"
+accent-soft:    "#d9e9fb"
+# 主按钮颜色（底部"启动 xxx"按钮）
+button-color:   "#2f8fe8"
+
+# ===== 通用配色 =====
 # 桌面背景图（建议 1080x2340 竖屏；会自动居中裁剪铺满）
-desktop-image: "/setboot/bg.png"
-# background=/setboot/bg.jpg
+# 毛玻璃风格下会自动加一层浅色蒙版，保证深色文字仍然清晰
+# desktop-image: "/setboot/bg.png"
+# background: /setboot/bg.jpg
 
-# 背景渐变（无背景图时生效；有背景图时作为兜底）
-bg-top:    "#1a1a2e"
-bg-bottom: "#16213e"
-
-# 文字与面板配色
 title-color:      "#ffd700"   # 大标题
-text-color:       "#eeeeee"   # 菜单项文字
-dim-color:        "#9aa4b2"   # 次要文字
-panel-color:      "#0f3460"   # 普通项底板
-border-color:     "#e94560"   # 普通项边框
-selected-bg:      "#e94560"   # 选中项底板
-selected-fg:      "#ffffff"   # 选中项文字
-accent-color:     "#22d3ee"   # 动作项/倒计时/分区标题强调色
+text-color:       "#1a2230"   # 菜单项文字（浅色风格用深色字）
+dim-color:        "#77828f"   # 次要文字
+panel-color:      "#0f3460"   # classic: 普通项底板
+border-color:     "#e94560"   # classic: 普通项边框
+selected-bg:      "#e94560"   # classic: 选中项底板
+selected-fg:      "#ffffff"   # classic: 选中项文字
+
+# ===== 想回到经典深色界面，把下面两行取消注释 =====
+# style: classic
+# bg-top: "#1a1a2e"
+# bg-bottom: "#16213e"
