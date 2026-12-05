@@ -68,9 +68,15 @@ if [ ! -f /data/setboot/file.txt ]; then
 # 格式: 名称|boot.img路径|dtbo.img路径|图标|参数
 # 路径相对于 /data；系统 boot.img 默认写到 recovery 分区
 #
-# 示例:
+# Android 必须带 direct=，表示它就在 boot 分区里，菜单不写分区、直接交出控制权
+Android|
+direct=Android
+default=Android
+timeout=7
+
+# 其它系统示例（菜单会把 v0 镜像自动重包成 v1 再写 recovery 分区）
+# Windows|/setboot/windows/boot.img
 # MIUI 14|/setboot/miui14/boot.img|/setboot/miui14/dtbo.img
-# LineageOS 21|/setboot/los21/boot.img|/setboot/los21/dtbo.img
 EOF
         echo "[*] 已创建示例配置: /data/setboot/file.txt"
     fi
@@ -88,10 +94,11 @@ echo "  - 官方 OTA / 完整包会覆盖 boot，菜单没了就重刷一次本�
 echo ""
 echo "下一步:"
 echo "  1. 编辑 /data/setboot/file.txt 添加启动项"
-echo "  2. 将各系统 boot.img / dtbo.img 放到 /data/setboot/ 对应目录"
+echo "  2. 将各系统 boot.img / dtbo.img 放到 /data/setboot/ 对应目录
+  3. 将原版 recovery 镜像放到 /data/setboot/recovery.img，Recovery 项才能正常工作"
 echo ""
 echo "操作说明:"
-echo "  音量+ / 音量- : 上下选择，同时取消倒计时"
-echo "  电源键 / 触屏点按 : 确认启动"
-echo "  高级选项 : Recovery / Fastboot / EDL / 重启 / 关机"
+echo "  音量+ / 音量- : 上下选择，同时取消倒计时（默认 7 秒）"
+echo "  电源键 : 执行选中；触屏先点选，双击同一张才执行"
+echo "  高级选项 : Recovery / Fastboot / Fastbootd / EDL 9008 / 关机"
 echo ""

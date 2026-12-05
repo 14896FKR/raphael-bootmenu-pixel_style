@@ -27,6 +27,14 @@ Windows 11 ARM|/setboot/win11/boot.img||/setboot/icons/win11.png
 Ubuntu 24.04|/setboot/ubuntu/boot.img|/setboot/ubuntu/dtbo.img|/setboot/icons/ubuntu.png
 iOS 16|/setboot/ios/boot.img||/setboot/icons/ios.png
 
+# ===== 本仓库补充（boot 分区形态）=====
+# · 配置查找顺序：cache 分区 /setboot → userdata /data/setboot → ramdisk /stage
+# · direct=<系统名>：该系统的 boot.img 是整份 boot 分区备份时，菜单不写分区，
+#   直接把控制权交给内核里的原厂 init（用于"当前系统已占着 boot 分区"的项）
+# · recovery.img 放到同一目录（/setboot/recovery.img），「Recovery」项会先用它
+#   把原版 recovery 写回分区，再重启进 recovery（Windows 占用 recovery 后必需）
+# · 高级页动作：Recovery / Fastboot / Fastbootd / EDL 9008 / 关机
+#
 # ===== 二、全局设置（key=value，也可用 key: value）=====
 # 倒计时秒数：到点自动启动默认项；任意按键 / 触摸 / 滑动可取消。0 = 关闭。
 timeout=10

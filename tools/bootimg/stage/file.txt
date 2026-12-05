@@ -1,0 +1,4 @@
+Android|
+direct=Android
+default=Android
+timeout=7

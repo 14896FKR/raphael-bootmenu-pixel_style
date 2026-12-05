@@ -6,6 +6,7 @@
 # v1.0 有两套界面风格：
 #   glass   = 浅色毛玻璃卡片（默认，参考 iOS 风格：淡青→白→淡紫渐变 + 白色大圆角卡片）
 #   classic = v0.x 的深色列表（旧主题文件没写 style 时自动识别为 classic）
+# 像素风：style: pixel（本仓库默认风格；8bit / pixel-art 也认）
 style: glass
 
 # ===== 毛玻璃风格专用 =====

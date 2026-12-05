@@ -120,9 +120,9 @@ static void set_selinux_permissive(void) {
 #define BOOTMENU_VERSION "1.0"
 
 /* Menu item types */
-enum { ITEM_ROM = 0, ITEM_RECOVERY, ITEM_FASTBOOT, ITEM_EDL, ITEM_REBOOT,
+enum { ITEM_ROM = 0, ITEM_RECOVERY, ITEM_FASTBOOT, ITEM_FASTBOOTD, ITEM_EDL, ITEM_REBOOT,
        ITEM_POWEROFF, ITEM_CHARGE, ITEM_DEMO };   /* DEMO = test-mode entry */
-enum { STYLE_GLASS = 0, STYLE_CLASSIC = 1 };     /* v1.0 light glass / legacy dark */
+enum { STYLE_GLASS = 0, STYLE_CLASSIC = 1, STYLE_PIXEL = 2 };  /* glass / legacy dark / pixel */
 
 /* ============ Framebuffer ============ */
 static int fb_fd = -1;
@@ -548,14 +548,15 @@ static unsigned int T_title = G_TEXT, T_accent = G_ACCENT;
 static unsigned int T_accent_soft = G_ACCENT_SOFT, T_shadow = G_SHADOW;
 static int T_card_alpha = G_CARD_ALPHA;   /* glass card fill opacity 0..255 */
 static int T_shadow_alpha = 42;
-static int ui_style = STYLE_GLASS;     /* glass = v1.0 default, classic = v0.x */
+static int ui_style = STYLE_PIXEL;     /* default pixel list, classic = v0.x */
 
 /* Desktop background image (RGB, scaled to screen); NULL = gradient */
 static unsigned char *bg_buf = NULL;
 
 /* Config settings */
-static int    cfg_timeout = 0;          /* countdown seconds, 0 = disabled */
+static int    cfg_timeout = 7;          /* countdown seconds, 0 = disabled */
 static char   cfg_default_name[MAX_NAME_LEN] = "";
+static char   cfg_direct_name[MAX_NAME_LEN] = "";   /* ROM that boots natively */
 static char   cfg_theme_path[MAX_PATH_LEN] = "";
 static int    rom_count = 0;            /* number of ROM entries (before actions) */
 static int    default_item_idx = -1;    /* resolved default ROM index */
@@ -1873,7 +1874,9 @@ static void load_theme(const char *path) {
         if (!strcmp(kl, "style") || !strcmp(kl, "layout") || !strcmp(kl, "ui-style")) {
             char vl[32]; strncpy(vl, val, sizeof(vl)-1); vl[sizeof(vl)-1]='\0';
             bm_lower(vl);
-            ui_style = (!strcmp(vl, "classic") || !strcmp(vl, "grub") || !strcmp(vl, "dark"))
+            if (!strcmp(vl, "pixel") || !strcmp(vl, "8bit") || !strcmp(vl, "pixel-art"))
+                ui_style = STYLE_PIXEL;
+            else ui_style = (!strcmp(vl, "classic") || !strcmp(vl, "grub") || !strcmp(vl, "dark"))
                        ? STYLE_CLASSIC : STYLE_GLASS;
             user_style = 1;
         } else if (!strcmp(kl, "card-alpha") || !strcmp(kl, "panel-alpha")) {
@@ -1920,10 +1923,10 @@ static void load_theme(const char *path) {
     if (!user_style) {
         /* Legacy theme files (dark colors, no style key) keep the classic look */
         int r = (T_bg_top >> 16) & 0xFF, g = (T_bg_top >> 8) & 0xFF, b = T_bg_top & 0xFF;
-        if (r + g + b < 0x1a0) ui_style = STYLE_CLASSIC;
+        if (r + g + b < 0x1a0 && ui_style != STYLE_PIXEL) ui_style = STYLE_CLASSIC;
     }
     bm_log("[BootMenu] Theme loaded: %s (style=%s)\n", path,
-           ui_style == STYLE_GLASS ? "glass" : "classic");
+           ui_style == STYLE_PIXEL ? "pixel" : (ui_style == STYLE_GLASS ? "glass" : "classic"));
 }
 
 /* ============ Battery ============ */
@@ -2163,6 +2166,11 @@ static int parse_config(const char *path) {
             } else if (!strcmp(kl, "default") || !strcmp(kl, "default_entry")) {
                 strncpy(cfg_default_name, val, MAX_NAME_LEN - 1);
                 printf("[BootMenu] Config default='%s'\n", cfg_default_name);
+            } else if (!strcmp(kl, "direct") || !strcmp(kl, "native") || !strcmp(kl, "handover")) {
+                /* Entry that exists on the current boot partition already; the
+                   wrapper boots it by exec'ing the real init instead of flashing. */
+                strncpy(cfg_direct_name, val, MAX_NAME_LEN - 1);
+                printf("[BootMenu] Config direct='%s'\n", cfg_direct_name);
             } else if (!strcmp(kl, "theme") || !strcmp(kl, "theme-file") || !strcmp(kl, "themefile")) {
                 strncpy(cfg_theme_path, val, MAX_PATH_LEN - 1);
                 normalize_data_path(cfg_theme_path);
@@ -2224,8 +2232,8 @@ static void add_action_item(int type, const char *name) {
 static void append_action_items(void) {
     add_action_item(ITEM_RECOVERY, "Recovery");
     add_action_item(ITEM_FASTBOOT, "Fastboot");
+    add_action_item(ITEM_FASTBOOTD, "Fastbootd");
     add_action_item(ITEM_EDL, "EDL 9008");
-    add_action_item(ITEM_REBOOT, "Reboot 重启");
     add_action_item(ITEM_POWEROFF, "关机");
 }
 
@@ -2452,10 +2460,18 @@ static int wait_input(int timeout_ms, int *out_touch_x, int *out_touch_y) {
 }
 
 /* ============ Partition flashing ============ */
+static char g_flash_err[220];
+static void set_flash_err(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_flash_err, sizeof g_flash_err, fmt, ap);
+    va_end(ap);
+}
 static int flash_file_to_device(const char *src_path, const char *dev_path, const char *label) {
     int src_fd = open(src_path, O_RDONLY);
     if (src_fd < 0) {
         printf("[BootMenu] ERROR: Cannot open %s: %s\n", src_path, strerror(errno));
+        set_flash_err("open src errno=%d %s", errno, src_path);
         return -1;
     }
     struct stat st;
@@ -2478,6 +2494,7 @@ static int flash_file_to_device(const char *src_path, const char *dev_path, cons
         ssize_t w = write(dst_fd, buf, n);
         if (w != n) {
             printf("[BootMenu] ERROR: Write failed: %s\n", strerror(errno));
+            set_flash_err("write dst errno=%d", errno);
             close(src_fd);
             close(dst_fd);
             return -1;
@@ -2493,6 +2510,125 @@ static int flash_file_to_device(const char *src_path, const char *dev_path, cons
     close(src_fd);
     close(dst_fd);
     printf("[BootMenu] %s flash complete\n", label);
+    return 0;
+}
+
+/* Repack a v0 boot image onto the v1 header already present on the target
+ * partition (recovery only accepts v1 headers on this device). */
+static unsigned bm_rd32(const unsigned char *p) {
+    return (unsigned)p[0] | ((unsigned)p[1] << 8) | ((unsigned)p[2] << 16) | ((unsigned)p[3] << 24);
+}
+static void bm_wr32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+static void bm_wr64(unsigned char *p, unsigned long long v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)(v >> (8 * i));
+}
+static int bm_copy_range(int sfd, int dfd, off_t off, size_t len) {
+    static unsigned char buf[262144];
+    while (len) {
+        size_t n = len > sizeof buf ? sizeof buf : len;
+        ssize_t r = pread(sfd, buf, n, off);
+        if (r <= 0) return -1;
+        if (write(dfd, buf, (size_t)r) != r) return -1;
+        off += r;
+        len -= (size_t)r;
+    }
+    return 0;
+}
+static int bm_pad_zeros(int dfd, off_t from, off_t to) {
+    static unsigned char zeros[65536];
+    while (from < to) {
+        off_t n = to - from;
+        if (n > (off_t)sizeof zeros) n = (off_t)sizeof zeros;
+        if (write(dfd, zeros, (size_t)n) != n) return -1;
+        from += n;
+    }
+    return 0;
+}
+
+/* Flash a boot image; v0 sources are rewrapped with the partition header. */
+static int flash_boot_image(const char *src_path, const char *dev_path, const char *label) {
+    int sfd = open(src_path, O_RDONLY);
+    if (sfd < 0) return flash_file_to_device(src_path, dev_path, label);
+    struct stat ss;
+    if (fstat(sfd, &ss) < 0) { close(sfd); return -1; }
+    unsigned char sh[4096];
+    if (pread(sfd, sh, sizeof sh, 0) != (ssize_t)sizeof sh || memcmp(sh, "ANDROID!", 8)) {
+        close(sfd);
+        return flash_file_to_device(src_path, dev_path, label);
+    }
+    unsigned spage = bm_rd32(sh + 36);
+    if (spage < 512 || spage > 65536) spage = 4096;
+    unsigned sk = bm_rd32(sh + 8), sr = bm_rd32(sh + 16);
+    unsigned shv = bm_rd32(sh + 40);
+    if (shv == 1 || sk == 0) {
+        close(sfd);
+        return flash_file_to_device(src_path, dev_path, label);
+    }
+    int dfd = open(dev_path, O_RDWR | O_SYNC);
+    if (dfd < 0) { set_flash_err("rw open dst errno=%d %s", errno, dev_path); close(sfd); return -1; }
+    off_t part = lseek(dfd, 0, SEEK_END);
+    unsigned char tpl[4096];
+    if (part <= 0 || pread(dfd, tpl, sizeof tpl, 0) != (ssize_t)sizeof tpl ||
+        memcmp(tpl, "ANDROID!", 8) || bm_rd32(tpl + 40) != 1) {
+        close(dfd);
+        close(sfd);
+        return flash_file_to_device(src_path, dev_path, label);
+    }
+    unsigned page = bm_rd32(tpl + 36);
+    if (page < 512 || page > 65536) page = 4096;
+    unsigned rds = bm_rd32(tpl + 0x660);
+    unsigned rdo = bm_rd32(tpl + 0x664);
+    unsigned hs = bm_rd32(tpl + 0x66c);
+    unsigned char *dtbo = NULL;
+    if (rds && rdo) {
+        dtbo = malloc(rds);
+        if (!dtbo || pread(dfd, dtbo, rds, (off_t)rdo) != (ssize_t)rds) {
+            free(dtbo);
+            close(dfd);
+            close(sfd);
+            return flash_file_to_device(src_path, dev_path, label);
+        }
+    }
+    if (sr && sr < 1024) sr = 0;   /* placeholder ramdisk */
+    unsigned long long kpal = ((unsigned long long)sk + page - 1) / page * page;
+    unsigned long long rpal = ((unsigned long long)sr + page - 1) / page * page;
+    unsigned long long dtbo_off = page + kpal + rpal;
+    unsigned ram_src = spage + (unsigned)kpal;
+
+    unsigned char hdr[65536];
+    if (page > sizeof hdr) { set_flash_err("page too large %u", page); free(dtbo); close(dfd); close(sfd); return -1; }
+    memcpy(hdr, tpl, page);
+    bm_wr32(hdr + 8, sk);
+    bm_wr32(hdr + 16, sr);
+    bm_wr32(hdr + 24, 0);
+    bm_wr32(hdr + 36, page);
+    bm_wr32(hdr + 40, 1);
+    bm_wr32(hdr + 0x660, rds);
+    bm_wr64(hdr + 0x664, dtbo_off);
+    bm_wr32(hdr + 0x66c, hs ? hs : 1648);
+    bm_wr32(hdr + 0x670, 0);
+
+    printf("[BootMenu] %s: v0 -> v1 wrap kernel=%u ramdisk=%u dtbo=%u\n", label, sk, sr, rds);
+    if (lseek(dfd, 0, SEEK_SET) < 0) { set_flash_err("seek0 errno=%d", errno); }
+    int rc = 0;
+    if (write(dfd, hdr, page) != (ssize_t)page) { set_flash_err("hdr write errno=%d", errno); rc = -1; }
+    if (!rc && bm_copy_range(sfd, dfd, spage, sk)) { set_flash_err("kernel copy errno=%d", errno); rc = -1; }
+    if (!rc && sr && bm_copy_range(sfd, dfd, ram_src, sr)) { set_flash_err("ramdisk copy errno=%d", errno); rc = -1; }
+    if (!rc && bm_pad_zeros(dfd, (off_t)(page + kpal + rpal), (off_t)dtbo_off)) { set_flash_err("pad errno=%d", errno); rc = -1; }
+    if (!rc && rds && write(dfd, dtbo, rds) != (ssize_t)rds) { set_flash_err("dtbo write errno=%d", errno); rc = -1; }
+    /* Keep the stale tail: it may still carry the AVB block the bootloader wants. */
+    if (!rc) fsync(dfd);
+    free(dtbo);
+    close(dfd);
+    close(sfd);
+    if (rc) {
+        printf("[BootMenu] ERROR: rewrapped write failed\n");
+        return -1;
+    }
+    printf("[BootMenu] %s flash complete (%lld bytes, v1 header)\n", label, (long long)ss.st_size);
     return 0;
 }
 
@@ -2559,6 +2695,34 @@ static void reboot_fastboot(void) {
     hang_forever();
 }
 
+/* Userspace fastboot (fastbootd) is served by the recovery image. */
+static void reboot_fastbootd(void) {
+    bm_log("[BootMenu] Rebooting to fastbootd...\n");
+    write_bcb("boot-fastboot");
+    restart2("recovery");
+    usleep(300000);
+    reboot_cmd(LINUX_REBOOT_CMD_RESTART);
+    sysrq_trigger('b');
+    hang_forever();
+}
+
+static const char *recovery_img_path(void) {
+    if (access("/data/setboot/recovery.img", R_OK) == 0) return "/data/setboot/recovery.img";
+    if (access("/bmdata/setboot/recovery.img", R_OK) == 0) return "/bmdata/setboot/recovery.img";
+    return NULL;
+}
+
+/* Show a message and return after a key press or timeout. */
+static void wait_dismiss(int ms) {
+    int waited = 0;
+    while (waited < ms) {
+        int tx, ty;
+        int in = wait_input(500, &tx, &ty);
+        if (in == INPUT_SELECT || in == INPUT_TOUCH) break;
+        waited += 500;
+    }
+}
+
 /* Qualcomm Emergency Download mode (EDL / 9008) */
 static void reboot_edl(void) {
     bm_log("[BootMenu] Rebooting to EDL (9008 emergency download)...\n");
@@ -2610,6 +2774,10 @@ static void activate_entry(int idx) {
         case ITEM_FASTBOOT:
             fb_close(); close_input_devices();
             reboot_fastboot();
+            break;
+        case ITEM_FASTBOOTD:
+            fb_close(); close_input_devices();
+            reboot_fastbootd();
             break;
         case ITEM_EDL:
             fb_close(); close_input_devices();
@@ -2799,21 +2967,90 @@ static int collect_actions(int *out, int cap) {
     return n;
 }
 
-static void glass_layout(void) {
+static void px_grid_layout(void);
+static void px_set_icon_sz(int s);
+static void px_set_bar_icon_sz(int s);
+
+/* Pixel style list: one wide row per item, no launch button, panel row pinned to the bottom. */
+static void px_grid_layout(void) {
     gcard_count = 0;
     int W = fb_width, H = fb_height;
-    int pad = W * 48 / 1000;
+    int pad = W * 56 / 1000;
+    int gap = H * 18 / 1000;
     int cw = W - pad * 2;
-    int area_top = H * 272 / 1000;
-    int btn_h = H * 70 / 1000;
-    int btn_y = H - H * 186 / 1000;
+    g_btn_x = pad; g_btn_y = H + 8; g_btn_w = cw; g_btn_h = 0;
+    int area_top = H * 118 / 1000;
+    int adv_h_base = H * 70 / 1000;
+
+    int idxs[36], n = 0;
+    if (g_adv_open) {
+        int act[36];
+        int na = collect_actions(act, 32);
+        for (int i = 0; i < na && n < 36; i++) idxs[n++] = act[i];
+    } else {
+        for (int i = 0; i < entry_count && n < 36; i++)
+            if (entries[i].type == ITEM_ROM || entries[i].type == ITEM_DEMO)
+                idxs[n++] = i;
+    }
+
+    g_total_rows = n;
+    g_vis_rows = n;
+    g_scroll = 0;
+    int rows = n < 1 ? 1 : n;
+    int ch = 0, isz = 0;
+    /* Two passes: the icon size fixes the bottom bar height, which feeds back into row height. */
+    for (int pass = 0; pass < 2; pass++) {
+        int avail = g_adv_y - gap - area_top;
+        if (avail < 100) avail = 100;
+        ch = (avail - gap * (rows - 1)) / rows;
+        if (ch > H * 186 / 1000) ch = H * 186 / 1000;
+        if (ch < H * 90 / 1000) ch = H * 90 / 1000;
+        isz = ch * 46 / 100;
+        if (isz > cw * 30 / 100) isz = cw * 30 / 100;
+        if (isz < 40) isz = 40;
+        g_adv_h = adv_h_base;
+        g_adv_y = H - H * 18 / 1000 - g_adv_h;
+    }
+    px_set_icon_sz(isz);
+    px_set_bar_icon_sz(g_adv_h * 40 / 100 < 56 ? 56 : g_adv_h * 40 / 100);
+    g_card_h = ch;
+
+    int avail = g_adv_y - gap - area_top;
+    if (avail < 100) avail = 100;
+    int block = rows * ch + gap * (rows - 1);
+    int y0 = area_top + (avail - block) / 2;
+    for (int i = 0; i < n; i++) {
+        gcard_t *c = &gcards[gcard_count++];
+        c->x = pad;
+        c->y = y0 + i * (ch + gap);
+        c->w = cw; c->h = ch;
+        c->item = idxs[i];
+        c->kind = CARD_ROM;
+    }
+    gcard_t *adv = &gcards[gcard_count++];
+    adv->x = pad; adv->y = g_adv_y; adv->w = W - pad * 2; adv->h = g_adv_h;
+    adv->item = -1; adv->kind = g_adv_open ? CARD_BACK : CARD_ADV;
+}
+
+static void glass_layout(void) {
+    if (ui_style == STYLE_PIXEL) { px_grid_layout(); return; }
+    gcard_count = 0;
+    int W = fb_width, H = fb_height;
+    int is_px = (ui_style == STYLE_PIXEL);
+    int pad = is_px ? W * 56 / 1000 : W * 48 / 1000;
+    int cw = W - pad * 2;
+    int area_top = is_px ? H * 205 / 1000 : H * 272 / 1000;
+    int btn_h = is_px ? 0 : H * 70 / 1000;
+    int btn_y = is_px ? H + 8 : H - H * 186 / 1000;
     g_btn_x = pad; g_btn_y = btn_y; g_btn_w = cw; g_btn_h = btn_h;
-    g_adv_h = H * 60 / 1000;
-    g_adv_y = btn_y - H * 20 / 1000 - g_adv_h;
-    int adv_y = g_adv_open ? btn_y : g_adv_y;
-    int adv_h = g_adv_open ? btn_h : g_adv_h;
+    g_adv_h = is_px ? H * 56 / 1000 : H * 60 / 1000;
+    g_adv_y = is_px ? H - H * 16 / 1000 - g_adv_h : btn_y - H * 20 / 1000 - g_adv_h;
+    int adv_y = (g_adv_open && !is_px) ? btn_y : g_adv_y;
+    int adv_h = (g_adv_open && !is_px) ? btn_h : g_adv_h;
     int area_bot = adv_y - H * 14 / 1000;
-    if (g_adv_open) area_top = H * 250 / 1000;
+    if (is_px) {
+        area_top = H * 205 / 1000;
+    } else if (g_adv_open) area_top = H * 250 / 1000;
 
     int idxs[36], n = 0;
     if (g_adv_open) {
@@ -2825,7 +3062,7 @@ static void glass_layout(void) {
             if (entries[i].type == ITEM_ROM || entries[i].type == ITEM_DEMO) idxs[n++] = i;
     }
 
-    int gap = H * 12 / 1000;
+    int gap = is_px ? H * 16 / 1000 : H * 12 / 1000;
     int avail = area_bot - area_top;
     if (avail < 100) avail = 100;
     g_total_rows = n;
@@ -2847,7 +3084,8 @@ static void glass_layout(void) {
         if (vis < 1) vis = 1;
         if (vis > n) vis = n;
     }
-    if (hh > H * 120 / 1000) hh = H * 120 / 1000;
+    if (hh > (is_px ? H * 175 / 1000 : H * 120 / 1000))
+        hh = is_px ? H * 175 / 1000 : H * 120 / 1000;
     g_card_h = hh;
     g_vis_rows = vis;
 
@@ -2888,6 +3126,8 @@ static int glass_hit(int tx, int ty) {
     }
     return -1;
 }
+
+#include "ui_pixel.h"
 
 static void draw_check(int cx, int cy, int s, unsigned int color) {
     int t = s / 6; if (t < 2) t = 2;
@@ -3007,6 +3247,7 @@ static void glass_card(gcard_t *c) {
         switch (e->type) {
         case ITEM_RECOVERY: letter[0] = 'R'; break;
         case ITEM_FASTBOOT: letter[0] = 'F'; break;
+        case ITEM_FASTBOOTD: letter[0] = 'F'; break;
         case ITEM_EDL:      letter[0] = 'E'; break;
         case ITEM_REBOOT:   letter[0] = 'B'; break;
         case ITEM_POWEROFF: letter[0] = 'P'; break;
@@ -3162,6 +3403,7 @@ drm_flush();
 
 static void render_menu(int cd_remaining) {
     if (ui_style == STYLE_GLASS) render_glass(cd_remaining);
+    else if (ui_style == STYLE_PIXEL) render_pixel(cd_remaining);
     else render_menu_classic(cd_remaining);
 }
 
@@ -3311,6 +3553,7 @@ static void render_charge_screen(void) {
 
     int pct = battery_pct < 0 ? 0 : battery_pct;
     if (pct > 100) pct = 100;
+    if (ui_style == STYLE_PIXEL) { px_charge(pct, charge_page_charging); drm_flush(); return; }
 
     int bw = W * 54 / 100, bh = bw * 44 / 100;
     int cx = W / 2, cy = H * 42 / 100;
@@ -3366,6 +3609,7 @@ static void render_charge_screen(void) {
 
 /* Boot animation played right after a system is chosen */
 static void play_boot_anim(boot_entry_t *e) {
+    if (ui_style == STYLE_PIXEL) { px_boot_anim(e ? e->name : "BootMenu"); return; }
     draw_background();
     int W = fb_width, H = fb_height, cx = W / 2;
     int isz = W * 24 / 100;
@@ -3407,6 +3651,7 @@ static void play_boot_anim(boot_entry_t *e) {
 }
 
 static void render_flash_screen(const char *name, const char *status, int progress) {
+    if (ui_style == STYLE_PIXEL) { px_flash(name, status, progress); return; }
     draw_background();
     if (ui_style == STYLE_GLASS) {
         int W = fb_width, H = fb_height, cx = W / 2;
@@ -3456,6 +3701,7 @@ static void render_flash_screen(const char *name, const char *status, int progre
 }
 
 static void render_error_screen(const char *msg) {
+    if (ui_style == STYLE_PIXEL) { px_error(msg); return; }
     draw_background();
     draw_text_centered(fb_width / 2, fb_height / 2 - 40, "ERROR", COLOR_STATUS_ERR);
     draw_text_centered(fb_width / 2, fb_height / 2, msg, T_text);
@@ -3673,6 +3919,8 @@ int main(int argc, char **argv) {
     int cd_ms = cfg_timeout * 1000;
     int cd_left = cfg_timeout;
     int last_shown = cd_left;
+    bm_log("[BootMenu] countdown active=%d timeout=%d default=%d\n",
+           cd_active, cfg_timeout, default_item_idx);
     render_menu(cd_active ? cd_left : -1);
 
     while (1) {
@@ -3700,19 +3948,20 @@ int main(int argc, char **argv) {
                     bm_log("[BootMenu] Countdown elapsed, booting '%s'\n",
                            entries[default_item_idx].name);
                     selected = default_item_idx;
-                    goto do_flash;
+                    goto activate;
                 }
             }
             continue;
         }
         int was_active = cd_active;
         cd_active = 0;
+        if (was_active) bm_log("[BootMenu] countdown cancelled by input %d\n", inp);
         switch (inp) {
         case INPUT_VOL_UP:
         case INPUT_VOL_DN: {
             int dir = (inp == INPUT_VOL_UP) ? -1 : 1;
             int old_sel = selected;
-            if (ui_style == STYLE_GLASS) selected = move_selection(dir);
+            if (ui_style != STYLE_CLASSIC) selected = move_selection(dir);
             else selected = (selected + (dir > 0 ? 1 : -1) + entry_count) % entry_count;
             clamp_scroll();
             if (!patch_selection(old_sel, selected)) render_menu(-1);
@@ -3724,10 +3973,10 @@ int main(int argc, char **argv) {
                 render_menu(-1);
                 break;
             }
-            if (g_adv_open && ui_style == STYLE_GLASS) { g_adv_open = 0; render_menu(-1); break; }
+            if (g_adv_open && ui_style != STYLE_CLASSIC) { g_adv_open = 0; render_menu(-1); break; }
             goto activate;
         case INPUT_TOUCH_DOWN: {
-            if (ui_style == STYLE_GLASS) {
+            if (ui_style != STYLE_CLASSIC && ui_style != STYLE_PIXEL) {
                 int hit = glass_hit(tx, ty);
                 if (cfg_debug || (hit >= 0 && hit < entry_count && hit != selected)) {
                     int old_sel = selected;
@@ -3738,7 +3987,7 @@ int main(int argc, char **argv) {
             break;
         }
         case INPUT_TOUCH: {
-            if (ui_style == STYLE_GLASS) {
+            if (ui_style != STYLE_CLASSIC) {
                 if (touch_swipe) {
                     int old_sel = selected;
                     selected = move_selection(touch_swipe_dy < 0 ? 1 : -1);
@@ -3779,6 +4028,12 @@ int main(int argc, char **argv) {
                     goto activate;
                 }
                 if (hit >= 0) {
+                    if (ui_style == STYLE_PIXEL && hit != selected) {
+                        int old_sel = selected;
+                        selected = hit;
+                        if (!patch_selection(old_sel, selected)) render_menu(-1);
+                        break;
+                    }
                     selected = hit;
                     if (test_mode) {
                         bm_log("[BootMenu] Test mode: tap hit=%d, launch blocked\n", hit);
@@ -3805,26 +4060,57 @@ int main(int argc, char **argv) {
     }
 
 activate:
-    if (entries[selected].type == ITEM_RECOVERY) {
-        bm_log("[BootMenu] Recovery selected, exiting to OrangeFox recovery\n");
+    if (entries[selected].type == ITEM_ROM && cfg_direct_name[0] &&
+        !strcmp(entries[selected].name, cfg_direct_name)) {
+        bm_log("[BootMenu] Direct boot '%s': handing over to init\n", entries[selected].name);
+        play_boot_anim(&entries[selected]);
+        fb_close();
+        close_input_devices();
+        usleep(300000);
+        return 4;
+    }
+    if (entries[selected].type == ITEM_RECOVERY ||
+        entries[selected].type == ITEM_FASTBOOTD) {
+        int fd_mode = entries[selected].type == ITEM_FASTBOOTD;
+        const char *title = fd_mode ? "Fastbootd" : "Recovery";
+        const char *rimg = recovery_img_path();
+        bm_log("[BootMenu] %s selected, exiting to %s\n", title,
+               fd_mode ? "fastbootd" : "OrangeFox recovery");
         if (access("/system/bin/recovery", X_OK) != 0) {
-            render_error_screen("找不到 /system/bin/recovery，无法进入 Recovery");
-            int w0 = 0;
-            while (w0 < 8000) {
-                int tx0, ty0;
-                if (wait_input(500, &tx0, &ty0) == INPUT_TOUCH) break;
-                w0 += 500;
+            /* Boot partition: the recovery partition may hold another payload
+               (Windows UEFI). Put the real recovery image back first. */
+            if (!rimg) {
+                render_error_screen("No recovery.img found");
+                wait_dismiss(8000);
+                fb_close();
+                close_input_devices();
+                return 0;
             }
-            render_menu(-1);
-            goto menu_again;
+            char rdev[160];
+            snprintf(rdev, sizeof(rdev), "%s", part_dev_path("recovery"));
+            bm_log("[BootMenu] Restoring %s to %s\n", rimg, rdev);
+            render_flash_screen(title, "Restoring recovery", 10);
+            if (flash_file_to_device(rimg, rdev, "recovery.img") < 0) {
+                render_error_screen("recovery.img write failed");
+                wait_dismiss(8000);
+                fb_close();
+                close_input_devices();
+                return 0;
+            }
+            render_flash_screen(title, "Rebooting", 100);
+            sleep(1);
+            fb_close();
+            close_input_devices();
+            if (fd_mode) reboot_fastbootd();
+            reboot_recovery();
+            return 0;
         }
-        /* Transition frame instead of dropping straight to black while
-           recovery re-initialises the display. */
-        render_flash_screen("Recovery", "正在进入 Recovery", 100);
+        /* Recovery env: the stock recovery binary is here, hand over to init. */
+        render_flash_screen(title, "Starting", 100);
         sleep(1);
         fb_close();
         close_input_devices();
-        usleep(500000);     /* let the kernel release DRM master first */
+        usleep(500000);
         return 0;
     }
     if (entries[selected].type != ITEM_ROM) {
@@ -3847,8 +4133,9 @@ do_flash: {
 
     snprintf(status, sizeof(status), "正在写入 boot.img 到 %s", bdst);
     render_flash_screen(ent->name, status, 0);
-    if (flash_file_to_device(ent->boot_img, bdev, "boot.img") < 0) {
-        render_error_screen("写入 boot.img 失败，请检查镜像路径");
+    if (flash_boot_image(ent->boot_img, bdev, "boot.img") < 0) {
+        snprintf(status, sizeof(status), "写入失败: %s", g_flash_err[0] ? g_flash_err : "unknown");
+        render_error_screen(status);
         int waited = 0;
         while (waited < 8000) {
             int tx, ty;
@@ -3961,6 +4248,15 @@ int main(int argc, char **argv) {
     selected = (rom_count > 0) ? (rom_count > 1 ? 1 : 0) : 0;
     play_boot_anim(&entries[selected]);
     shot("anim");
+    if (getenv("BM_ARC_STRIP")) {
+        for (int i = 0; i < 8; i++) {
+            char nm[64];
+            fill_rect(0, 0, fb_width, fb_height, PX_BG);
+            px_spinner_frame(i * 45);
+            snprintf(nm, sizeof(nm), "arc%d", i);
+            shot(nm);
+        }
+    }
 
     render_flash_screen(entries[selected].name, "正在写入 boot.img 到 recovery", 45);
     shot("flash");

@@ -13,3 +13,9 @@ ramdisk/
 *.swp
 *~
 .DS_Store
+__pycache__/
+*.pyc
+
+# Node deps for tools/
+node_modules/
+package-lock.json
